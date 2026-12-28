@@ -72,6 +72,7 @@ For other mods. Types are in `plugin/types/index.d.ts`.
 | Key | Content |
 |---|---|
 | `askedModel` | The model asked for with the last compaction, as `{ model, reason }`, or null. Written before each prompt the mod sends to resume the work, and valid for that prompt alone: `prompt.submit` tells it by its origin, `{ kind: 'plugin', name: 'context-guard' }`. |
+| `compactions` | The compactions of the current conversation, the oldest first, those before a resume included: when, who asked, the size and the model before and after, the note, what remained to do, the files written. The size and the model after are null until the next response gives them. |
 | `watch` | The mod's own bookkeeping: the compaction asked for, the background tasks that run. |
 
 ## Known limits

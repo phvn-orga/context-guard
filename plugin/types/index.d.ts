@@ -73,6 +73,12 @@ declare module 'claude-code' {
        * origin, `{ kind: 'plugin', name: 'context-guard' }`.
        */
       askedModel: ContextGuardAskedModel | null
+      /**
+       * The compactions of the current conversation, the oldest first, those
+       * before a resume included. The last one's size and model after it are
+       * null until the next response.
+       */
+      compactions: ContextGuardCompaction[]
       watch: Shaped<ContextGuardWatch>
     }
   }
