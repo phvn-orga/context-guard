@@ -1,0 +1,11 @@
+{
+  "name": "context-guard",
+  "owner": { "name": "phvn-orga" },
+  "plugins": [
+    {
+      "name": "context-guard",
+      "source": "./plugin",
+      "description": "Lets the agent see the size of its context and compact it at the right moment, on another model when the work that follows calls for one."
+    }
+  ]
+}

@@ -1,0 +1,84 @@
+# context-guard
+
+A Claude Code mod that lets the agent manage its own context. The agent sees how large its context is, compacts it by itself between two steps, and may ask to go on with another model.
+
+## Install
+
+```sh
+claude plugin marketplace add phvn-orga/context-guard
+claude plugin install context-guard@context-guard
+```
+
+Turn automatic compaction off in `/config` (or set `"autoCompactEnabled": false`). Otherwise Claude Code may still compact in the middle of a step.
+
+Linux and Windows are both supported.
+
+## What it does
+
+- **Tells the agent the size of its context**, in one line with each prompt, and during a long turn when a threshold is passed. The line goes at the end of the conversation, so the prompt cache holds.
+- **Gives the agent a tool to compact**, `mcp__context-guard__compact`. The agent decides when, without asking you. The compaction runs once its turn has ended. If something remains to do at once, the work then resumes by itself.
+- **Checks that the moment is safe**, and refuses otherwise, with the reason.
+- **Records every compaction**, whoever asked for it.
+
+| Size of the context | What the agent is told to do |
+|---|---|
+| Under 150k tokens | Go on: a compaction is refused, unless it changes the model |
+| From 150k | Send research to subagents, compact between two topics |
+| From 300k | Finish the step under way, then compact |
+
+### The tool
+
+| Field | Content |
+|---|---|
+| `note` | All that has to survive: decisions, state of the work, references. It is given to the compaction and joins the summary. |
+| `next` | What remains to do at once. It becomes the prompt that resumes the work. Without it, the session waits for you. |
+| `model`, `modelReason` | The model that work calls for, and why, when it is not the one that runs. |
+
+The agent is told to write nothing elsewhere to prepare a compaction: no file, no `CLAUDE.md`, no memory, no issue.
+
+### When it refuses
+
+- The context is under the lower threshold, and no other model is asked for.
+- A subagent or a background task still runs.
+- A question waits for you: a dialog is open, or an open topic of the [topics](https://github.com/phvn-orga/topics) register has one.
+- A model is asked for with nothing to do at once, or without a reason.
+- A weaker model is asked for while an open topic calls for more.
+
+A prompt you send before the compaction starts goes first, and the compaction is dropped. If the compaction does not run for another reason, the agent is told why and goes on with what it had left to do.
+
+### Another model
+
+The mod does not change the model itself: it publishes the one asked for, and [auto-model](https://github.com/phvn-orga/auto-model) (0.4.0 or later) runs the work that resumes on it. Without auto-model, the model stays.
+
+## Command
+
+`/context-guard` lists the ten latest compactions of all your sessions: who asked, the size and the model before and after, the note, what remained to do, and the files written during the turn that asked. The latest 200 are kept.
+
+## Options
+
+Set them with `/config` or at install.
+
+| Option | Default | Description |
+|---|---|---|
+| `lowerThreshold` | `150000` | Context size, in tokens, from which the agent delegates research and compacts between two topics. |
+| `upperThreshold` | `300000` | Context size, in tokens, from which the agent finishes the step under way, then compacts. |
+
+## State it publishes
+
+For other mods. Types are in `plugin/types/index.d.ts`.
+
+| Key | Content |
+|---|---|
+| `askedModel` | The model asked for with the last compaction, as `{ model, reason }`, or null. Written before each prompt the mod sends to resume the work, and valid for that prompt alone: `prompt.submit` tells it by its origin, `{ kind: 'plugin', name: 'context-guard' }`. |
+| `watch` | The mod's own bookkeeping: the compaction asked for, the background tasks that run. |
+
+## Known limits
+
+- A command left running for the whole session (a development server, a persistent monitor) blocks compactions until it stops. The refusal names it, so the agent can stop it.
+- A compaction the mod did not run is noticed from the context size, which the engine stops giving until the next response. Its asker reads `unknown` when nothing tells it.
+- The files listed are those written with Edit, Write and NotebookEdit. A file written by a shell command is not listed.
+- In a session nobody is at (`claude -p`, the SDK), the mod does nothing: such a session may exit before the work resumes.
+
+## License
+
+MIT

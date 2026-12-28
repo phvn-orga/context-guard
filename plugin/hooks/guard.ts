@@ -1,0 +1,373 @@
+// What the mod does with the engine: tells the main thread the size of its
+// context, takes its request for a compaction, runs it once the turn has
+// ended and resumes the work, and records every compaction, its own or not.
+//
+// The engine refuses a compaction while a turn runs, so a request waits in
+// the mod's state for the turn's end. `session.compact` and `classic.Stop`
+// do not reach the mods of some accounts: a compaction the mod did not run is
+// noticed from the engine's usage figures, which give no size from a
+// compaction to the next response, and the background tasks are followed from
+// the calls that start them and the notifications that end them.
+//
+// register.ts wires the engine's events to the functions below.
+
+import { atom, read, update } from 'claude-code'
+import type { EngineInterface } from 'claude-code'
+
+import type { ContextGuardAskedModel, ContextGuardAsker, ContextGuardCompaction, ContextGuardPending, ContextGuardWatch } from '../types'
+import {
+  DROPPED_TEXT,
+  TOOL,
+  TRACES_KEEP,
+  acceptedText,
+  askFrom,
+  blockersOf,
+  endedTasks,
+  familyOf,
+  instructionsText,
+  isWrittenByPerson,
+  levelOf,
+  notRunText,
+  openTopicsFrom,
+  ranText,
+  refusalText,
+  refusalsOf,
+  sizeText,
+  stillRunning,
+  taskOf,
+  thresholdsFrom,
+  tracesText,
+} from './rules'
+import type { Situation, Thresholds } from './rules'
+
+type $ = EngineInterface
+
+// Other mods' values, read without depending on them: typed `unknown` here,
+// so each is checked as it is read.
+declare module 'claude-code' {
+  interface PluginState {
+    topics: { register: unknown }
+    'auto-model': { picker: unknown }
+  }
+}
+
+// Plain, with no shape tag: auto-model reads it as it is.
+const askedModel = atom({ plugin: 'context-guard', key: 'askedModel' } as const, null as ContextGuardAskedModel | null)
+// Change the tag when the fields change: a value an earlier version stored outlives a reload.
+const EMPTY: ContextGuardWatch = { session: null, pending: null, tasks: [] }
+const watch = atom({ plugin: 'context-guard', key: 'watch' } as const, EMPTY, { shape: 'watch-1' })
+
+function patch($: $, change: Partial<ContextGuardWatch>) {
+  return update($, watch, w => ({ ...w, ...change }))
+}
+
+let thresholds: Thresholds = thresholdsFrom({})
+
+export function readOptions(options: Readonly<Record<string, unknown>>) {
+  thresholds = thresholdsFrom(options)
+}
+
+// ---- What lives only as long as the module ----
+
+// Off in a session nobody is at (`claude -p`, the SDK): it may exit at the end
+// of the turn, before a compaction could resume the work.
+let isOn = false
+let isTurnRunning = false
+// A compaction of this mod is under way, and the person sent a prompt since it was asked of the engine.
+let isCompacting = false
+let hasPersonWritten = false
+// The size and the model of the main thread's last response; a null size: none yet, or none since a compaction.
+let last: { tokens: number | null; model: string | null } = { tokens: null, model: null }
+// The level of the last size the agent was told: a long turn is told again only past the next threshold.
+let toldLevel = 0
+// The files the running turn wrote.
+let files: string[] = []
+// The trace whose size and model after wait for the next response.
+let unmeasured: { key: string; trace: ContextGuardCompaction } | null = null
+// A `/compact` that was run, by whom and with what to keep, until the compaction is noticed or a request shows there was none.
+let commanded: { by: ContextGuardAsker; mod?: string; note: string } | null = null
+
+const EDIT_TOOLS = ['Edit', 'Write', 'NotebookEdit']
+const RUNNING = ['pending', 'running', 'waiting']
+
+async function sizeNow($: $): Promise<number | null> {
+  return (await $.session.usage()).context.tokens ?? null
+}
+
+/** A row the agent reads and the person does not see; it rides the next request. */
+function tell($: $, text: string) {
+  return $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } })
+}
+
+// ---- The conversation ----
+
+/** `session.start`, a reload of the mod included. */
+export async function start($: $, isInteractive: boolean) {
+  isOn = isInteractive
+  if (!isOn) return
+  isTurnRunning = (await $.session.info()).state?.status === 'busy'
+  await enter($)
+  await $.tool.register({ ...TOOL, isDeferred: false })
+  await $.command.register({ name: 'context-guard', description: 'Lists the latest compactions: who asked, the size and the model before and after, the note' })
+  void purge($).catch(() => undefined)
+  // Asked for before the reload, whose timer went with it.
+  if ((await read($, watch)).pending && !isTurnRunning) $.clock.after(0, () => void run($).catch(() => undefined))
+}
+
+// Another conversation (a /clear, a resume) starts over, but for the background tasks, which go on.
+async function enter($: $) {
+  const id = await $.session.id()
+  if ((await read($, watch)).session === id) return
+  forget()
+  await patch($, { session: id, pending: null })
+}
+
+/** The rows were swapped (a /clear, a resume, a rewind): the size known is not theirs. */
+export function forget() {
+  last = { tokens: null, model: last.model }
+  toldLevel = 0
+  unmeasured = null
+}
+
+/** `session.load`, once it ran. */
+export async function loaded($: $) {
+  if (!isOn) return
+  forget()
+  await enter($)
+}
+
+// ---- The tool ----
+
+async function situation($: $): Promise<Situation> {
+  const [agents, info, register, now] = await Promise.all([
+    $.agent.list(),
+    $.session.info(),
+    $.state.get({ plugin: 'topics', key: 'register' }).then(r => r.value, () => undefined),
+    $.clock.now(),
+  ])
+  return {
+    agents: agents.filter(a => RUNNING.includes(a.status)).map(a => a.description),
+    tasks: stillRunning((await read($, watch)).tasks, now),
+    isAsking: info.state?.status === 'waiting',
+    topics: openTopicsFrom(register),
+  }
+}
+
+// The model the main thread runs on: what auto-model sends its requests out
+// with when it is there, since the response that makes the call has not ended.
+async function currentModel($: $) {
+  const picker = await $.state.get({ plugin: 'auto-model', key: 'picker' }).then(r => r.value as any, () => undefined)
+  return familyOf(picker?.value?.applied?.model) ?? familyOf(last.model)
+}
+
+/** The agent's call. */
+export async function onTool($: $, input: unknown, agentId: string | undefined) {
+  if (agentId !== undefined) return { deny: `${TOOL.name} is the main thread's: a subagent's context goes with it.` }
+  const ask = askFrom(input)
+  if ('error' in ask) return { deny: ask.error }
+  const now = { ...(await situation($)), tokens: await sizeNow($), current: await currentModel($) }
+  const refusals = refusalsOf(ask, now, thresholds)
+  if (refusals.length > 0) return { deny: refusalText(refusals) }
+  await patch($, { pending: { ...ask, files: null } })
+  return { result: acceptedText(ask) }
+}
+
+// ---- Running it ----
+
+/** `turn.start` of the main thread. */
+export function turnStarted() {
+  isTurnRunning = true
+  files = []
+}
+
+/** `turn.complete` of the main thread, once the other hooks are done. */
+export async function turnEnded($: $, reason: string) {
+  isTurnRunning = false
+  if (!isOn) return
+  const { pending } = await read($, watch)
+  if (!pending) return
+  if (reason !== 'answer') {
+    await drop($, 'the turn was cut short.')
+    return
+  }
+  if (pending.files === null) await patch($, { pending: { ...pending, files } })
+  // The engine compacts between two turns only, out of this hook.
+  $.clock.after(0, () => void run($).catch(() => undefined))
+}
+
+async function run($: $) {
+  const blockers = blockersOf(await situation($))
+  // Read last: a prompt of the person meanwhile drops the request.
+  const { pending } = await read($, watch)
+  if (!pending || isTurnRunning || isCompacting) return
+  if (blockers.length > 0) return giveUp($, pending, blockers.join(' Also, '))
+  const before = last
+  const ran = await compact($, pending.note)
+  // A turn came first: the person's drops the request, any other is waited for.
+  if (ran === 'turn') return hasPersonWritten ? drop($, 'a prompt of the person came first.') : undefined
+  if (ran !== null) return giveUp($, pending, ran.failure)
+  await patch($, { pending: null })
+  await record($, { by: 'agent', note: pending.note, next: pending.next, asked: pending.asked, files: pending.files ?? [] }, before)
+  await resume($, pending.asked, pending.next)
+}
+
+// The compaction itself: null once it ran, `turn` when one runs, or why it failed.
+async function compact($: $, note: string): Promise<null | 'turn' | { failure: string }> {
+  isCompacting = true
+  hasPersonWritten = false
+  try {
+    const { skip } = await $.session.compact({ instructions: instructionsText(note) })
+    return skip === undefined ? null : { failure: skip }
+  } catch (err) {
+    // A queued prompt makes the session busy before its turn starts.
+    if (isTurnRunning || (await $.session.info()).state?.status === 'busy') return 'turn'
+    return { failure: err instanceof Error ? err.message : String(err) }
+  } finally {
+    isCompacting = false
+  }
+}
+
+async function drop($: $, why: string) {
+  await patch($, { pending: null })
+  await tell($, notRunText(why, null))
+}
+
+// What auto-model reads of a prompt that resumes the work is written before it.
+async function resume($: $, asked: ContextGuardAskedModel | null, text: string | null) {
+  await update($, askedModel, () => asked)
+  if (text !== null) await $.prompt.submit({ text })
+}
+
+// The compaction did not run: the agent, which ended its turn for it, goes on
+// all the same when something remained to do.
+async function giveUp($: $, pending: ContextGuardPending, why: string) {
+  if (pending.next === null) return drop($, why)
+  await patch($, { pending: null })
+  await resume($, null, notRunText(why, pending.next))
+}
+
+// ---- Prompts ----
+
+/**
+ * `prompt.submit`: what the agent reads beside the prompt, the size of its
+ * context and what became of the compaction it asked for.
+ */
+export async function onPrompt($: $, e: any): Promise<string[]> {
+  if (!isOn) return []
+  await enter($)
+  // auto-model sends the prompt it held right after the compaction the person accepted.
+  await notice($, e.origin?.kind === 'plugin' && e.origin.name === 'auto-model' ? { by: 'mod', mod: 'auto-model' } : { by: 'unknown' })
+  const ended = e.origin?.kind === 'task-notification' ? endedTasks(e.text) : []
+  if (ended.length > 0) await endTasks($, ended)
+  const lines: string[] = []
+  if (isWrittenByPerson(e)) {
+    hasPersonWritten = true
+    if (!isCompacting && (await read($, watch)).pending) {
+      await patch($, { pending: null })
+      lines.push(DROPPED_TEXT)
+    }
+  }
+  // During a compaction, the size is the one before it, and the prompt goes after.
+  const tokens = isCompacting || commanded ? null : await sizeNow($)
+  if (tokens !== null) {
+    toldLevel = levelOf(tokens, thresholds)
+    lines.push(sizeText(tokens, thresholds))
+  }
+  return lines
+}
+
+// ---- Requests ----
+
+/** Before a request of the main thread: a compaction since the last one, inside a turn, is the engine's. */
+export async function stepStarts($: $) {
+  if (!isOn) return
+  await notice($, { by: 'engine' })
+  commanded = null
+}
+
+/** After a request of the main thread: its size, told when it goes past a threshold and the turn goes on. */
+export async function stepEnded($: $, model: string | undefined, goesOn: boolean) {
+  if (!isOn) return
+  const tokens = await sizeNow($)
+  last = { tokens, model: model ?? last.model }
+  await measure($)
+  if (tokens === null) return
+  const level = levelOf(tokens, thresholds)
+  if (level <= toldLevel || !goesOn) return
+  toldLevel = level
+  await tell($, sizeText(tokens, thresholds))
+}
+
+// ---- Tool calls: the files the turn writes, the background tasks ----
+
+/** Any tool call of the main thread, once it ran. */
+export async function toolEnded($: $, e: any, r: any) {
+  if (!isOn) return
+  if (EDIT_TOOLS.includes(e.tool) && r.deny === undefined && r.isError !== true) {
+    const path = e.file_path ?? e.notebook_path
+    if (typeof path === 'string' && !files.includes(path)) files = [...files, path]
+  }
+  // Stopped, or already gone when the call fails.
+  if (e.tool === 'TaskStop' && r.deny === undefined) return endTasks($, [e.task_id ?? e.shell_id])
+  const task = taskOf(e.tool, e, r.result, await $.clock.now())
+  if (task) await update($, watch, w => ({ ...w, tasks: [...w.tasks, task] }))
+}
+
+function endTasks($: $, ids: readonly unknown[]) {
+  return update($, watch, w => ({ ...w, tasks: w.tasks.filter(t => !ids.includes(t.id)) }))
+}
+
+// ---- Traces, one key each in the store: sessions write at the same time ----
+
+const PREFIX = 'compaction:'
+
+async function record($: $, c: Pick<ContextGuardCompaction, 'by' | 'mod' | 'note' | 'next' | 'asked' | 'files'>, before: typeof last) {
+  last = { tokens: null, model: before.model }
+  toldLevel = 0
+  const [at, session, cwd] = await Promise.all([$.clock.now(), $.session.id(), $.session.cwd()])
+  const trace: ContextGuardCompaction = { at, session, cwd, ...c, tokensBefore: before.tokens, tokensAfter: null, modelBefore: before.model, modelAfter: null }
+  unmeasured = { key: `${PREFIX}${at}:${session}`, trace }
+  $.ui.log(ranText(trace))
+  // A store that does not take it costs the trace, never the work that resumes.
+  await $.store.set(unmeasured.key, trace).catch(() => undefined)
+}
+
+async function measure($: $) {
+  if (unmeasured === null || last.tokens === null) return
+  const { key, trace } = unmeasured
+  unmeasured = null
+  await $.store.set(key, { ...trace, tokensAfter: last.tokens, modelAfter: last.model })
+}
+
+// A compaction this mod did not run: the size known is gone. `who`: who asked, when no command told.
+async function notice($: $, who: { by: ContextGuardAsker; mod?: string }) {
+  if (last.tokens === null || isCompacting || (await sizeNow($)) !== null) return
+  const asker = commanded ?? { ...who, note: '' }
+  commanded = null
+  await record($, { ...asker, next: null, asked: null, files: [] }, last)
+}
+
+/** `/compact`, typed by the person or run by a mod: heard before it runs. */
+export function compactCommanded(e: { args?: string; origin?: { kind: string; name?: string } }) {
+  commanded = { ...(e.origin?.kind === 'plugin' ? { by: 'mod', mod: e.origin.name } : { by: 'person' }), note: e.args ?? '' }
+}
+
+/** The session is idle: a `/compact` has ended. */
+export async function idle($: $) {
+  if (isOn && commanded) await notice($, { by: 'unknown' })
+}
+
+async function readTraces($: $): Promise<{ key: string; trace: ContextGuardCompaction }[]> {
+  const keys = (await $.store.keys()).filter(key => key.startsWith(PREFIX))
+  return Promise.all(keys.map(async key => ({ key, trace: (await $.store.get(key)) as ContextGuardCompaction })))
+}
+
+async function purge($: $) {
+  const traces = (await readTraces($)).sort((a, b) => b.trace.at - a.trace.at)
+  for (const { key } of traces.slice(TRACES_KEEP)) await $.store.delete(key)
+}
+
+/** `/context-guard`. */
+export async function listTraces($: $): Promise<string> {
+  return tracesText((await readTraces($)).map(t => t.trace))
+}
