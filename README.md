@@ -39,7 +39,7 @@ The agent is told to write nothing elsewhere to prepare a compaction: no file, n
 ### When it refuses
 
 - The context is under the lower threshold, and no other model is asked for.
-- A subagent or a background task still runs.
+- A subagent or a workflow still runs. A background command or a monitor does not refuse: the agent is told it runs, and so is the summary.
 - A question waits for you: a dialog is open, or an open topic of the [topics](https://github.com/phvn-orga/topics) register has one.
 - A model is asked for with nothing to do at once, or without a reason.
 - A weaker model is asked for while an open topic calls for more.
@@ -74,7 +74,6 @@ For other mods. Types are in `plugin/types/index.d.ts`.
 
 ## Known limits
 
-- A command left running for the whole session (a development server, a persistent monitor) blocks compactions until it stops. The refusal names it, so the agent can stop it.
 - A compaction the mod did not run is noticed from the context size, which the engine stops giving until the next response. Its asker reads `unknown` when nothing tells it.
 - The files listed are those written with Edit, Write and NotebookEdit. A file written by a shell command is not listed.
 - In a session nobody is at (`claude -p`, the SDK), the mod does nothing: such a session may exit before the work resumes.

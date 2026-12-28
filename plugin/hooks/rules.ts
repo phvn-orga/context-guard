@@ -54,7 +54,7 @@ export const TOOL = {
     'next: what you do right after, as an instruction to yourself. Leave it out when nothing remains to do at once: the session then waits for the person.',
     'model, with modelReason: only for a long run of work clearly above or below the model you run on, which you already know and start at once with next. The person is not asked, and a weaker model holds for that work only. Leave it out otherwise: the model stays. A short heavy task goes to a subagent on a stronger model instead.',
     'Rather than letting the context grow, send research to a subagent when only its conclusion will be used afterwards. Material you will work on stays in the session.',
-    'After the call, end your turn. The call is refused, with the reason, when the context is still small (unless you ask for another model), when a subagent or a background task still runs, or when a question waits for the person. A prompt the person sends before the compaction starts goes first and drops it.',
+    'After the call, end your turn. The call is refused, with the reason, when the context is still small (unless you ask for another model), when a subagent or a workflow still runs, or when a question waits for the person. A prompt the person sends before the compaction starts goes first and drops it.',
   ].join('\n'),
   inputSchema: {
     type: 'object',
@@ -105,14 +105,20 @@ export type Situation = {
   topics: readonly TopicView[]
 }
 
+// A workflow runs subagents, whose reports the work waits for; a command or a monitor may last as long as the session.
+const isWorkflow = (t: ContextGuardTask) => t.tool === 'Workflow'
+const named = (tasks: readonly ContextGuardTask[]) => tasks.map(t => `${t.id}: ${t.description}`).join('; ')
+
+/** The background tasks a compaction does not wait for: the agent is told of them. */
+export const lastingTasks = (tasks: readonly ContextGuardTask[]): ContextGuardTask[] => tasks.filter(t => !isWorkflow(t))
+
 /** What stands in the way of any compaction, now or once the turn has ended. */
 export const blockersOf = (s: Situation): string[] => {
   const questions = s.topics.filter(t => t.questions.length > 0)
+  const workflows = s.tasks.filter(isWorkflow)
   return [
     ...(s.agents.length ? [`${s.agents.length === 1 ? 'a subagent still runs' : `${s.agents.length} subagents still run`} (${s.agents.join('; ')}): wait for the report.`] : []),
-    ...(s.tasks.length
-      ? [`${s.tasks.length === 1 ? 'a background task still runs' : `${s.tasks.length} background tasks still run`} (${s.tasks.map(t => `${t.id}: ${t.description}`).join('; ')}): wait for its end, or stop it with TaskStop when it is no longer needed.`]
-      : []),
+    ...(workflows.length ? [`a workflow still runs (${named(workflows)}): wait for its end.`] : []),
     ...(s.isAsking ? ['a question is open on the person\'s screen: wait for the answer.'] : []),
     ...questions.map(t => `a question waits for the person on the topic "${t.label}" (${t.questions.join('; ')}): the answer needs what was said before it.`),
   ]
@@ -136,16 +142,17 @@ export const refusalsOf = (ask: Ask, s: Situation & { tokens: number | null; cur
 export const refusalText = (reasons: readonly string[]): string => `No compaction: ${reasons.join(' Also, ')}`
 
 /** What the agent reads when its compaction is accepted. */
-export const acceptedText = (ask: Ask): string =>
+export const acceptedText = (ask: Ask, tasks: readonly ContextGuardTask[] = []): string =>
   [
     'The compaction runs once this turn has ended',
     ask.next === null ? ', then the session waits for the person.' : `, then the work resumes with your next${ask.asked ? `, on ${ask.asked.model} when auto-model is installed` : ''}.`,
+    tasks.length ? ` Still running in the background (${named(tasks)}): the summary will say so. Stop with TaskStop what is no longer needed.` : '',
     ' End your turn now, with a line to the person on where the work stands.',
   ].join('')
 
 /** What the summarizer is told: the note is the agent's, and joins the summary whole. */
-export const instructionsText = (note: string): string =>
-  `The agent whose work this is left the note below for after the compaction. Carry all of it into the summary, its decisions and references word for word, and do not contradict it.\n\n<note>\n${note}\n</note>`
+export const instructionsText = (note: string, tasks: readonly ContextGuardTask[] = []): string =>
+  `The agent whose work this is left the note below for after the compaction. Carry all of it into the summary, its decisions and references word for word, and do not contradict it.\n\n<note>\n${note}${tasks.length ? `\n\nStill running in the background: ${named(tasks)}` : ''}\n</note>`
 
 /** The prompt that resumes the work when the compaction did not run. */
 export const notRunText = (why: string, next: string | null): string => `The compaction you asked for did not run: ${why}${next === null ? '' : `\n\nWhat you had left to do: ${next}`}`

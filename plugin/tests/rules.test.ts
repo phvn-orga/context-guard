@@ -59,11 +59,11 @@ test('a weaker model is refused while an open topic calls for more; a stronger o
   expect(refusalsOf(on('sonnet'), at({ topics, current: 'haiku' }), T)).toEqual([])
 })
 
-test('running subagents, background tasks and waiting questions each refuse, all said at once', () => {
-  const said = refusalsOf(plain, at({ agents: ['find callers'], tasks: [task()], isAsking: true, topics: [topic('cache', 'opus', ['Redis or in memory?'])] }), T)
+test('running subagents, workflows and waiting questions each refuse, all said at once', () => {
+  const said = refusalsOf(plain, at({ agents: ['find callers'], tasks: [task(), task({ id: 'w1', tool: 'Workflow', description: 'review' })], isAsking: true, topics: [topic('cache', 'opus', ['Redis or in memory?'])] }), T)
   expect(said).toHaveLength(4)
   expect(said[0]).toContain('a subagent still runs (find callers)')
-  expect(said[1]).toContain('a background task still runs (b1: the build)')
+  expect(said[1]).toContain('a workflow still runs (w1: review)')
   expect(said[2]).toContain("a question is open on the person's screen")
   expect(said[3]).toContain('the topic "cache" (Redis or in memory?)')
 })

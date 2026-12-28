@@ -190,22 +190,24 @@ test('refused to a subagent', async ($, on) => {
   expect(((await ask($, {}, 'a1')) as any).deny).toContain("the main thread's")
 })
 
-test('refused while a background task runs, until its notification or its stop', async ($, on) => {
+test('a background command does not refuse: the agent and the summary are told, until its notification or its stop', async ($, on) => {
   const { seen, clock } = engine(on)
   await start($)
-  const refused = async () => ((await ask($)) as any).deny
+  const said = async () => ((await ask($)) as any).result
+  const run = () => $.tool.call({ tool: 'Bash', command: 'make', description: 'the build', run_in_background: true } as any)
   await begin($)
-  await $.tool.call({ tool: 'Bash', command: 'make', description: 'the build', run_in_background: true } as any)
-  expect(await refused()).toContain('a background task still runs (b1: the build)')
+  await run()
+  expect(await said()).toContain('Still running in the background (b1: the build)')
   await $.prompt.submit({ text: '<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n</task-notification>', origin: { kind: 'task-notification' }, wait: false, turnId: 't1' } as any)
-  expect(await refused()).toBeUndefined()
-  await $.tool.call({ tool: 'Bash', command: 'make', run_in_background: true } as any)
-  expect(await refused()).toContain('b1: make')
+  expect(await said()).not.toContain('Still running')
+  await run()
   await $.tool.call({ tool: 'TaskStop', task_id: 'b1' } as any)
-  expect(await refused()).toBeUndefined()
+  expect(await said()).not.toContain('Still running')
+  await run()
   await end($)
   await clock.settle()
   expect(seen.compactions).toHaveLength(1)
+  expect(seen.compactions[0]).toContain('Still running in the background: b1: the build')
 })
 
 test('a weaker model is refused while an open topic calls for more, read against the model auto-model runs the session on', async ($, on) => {

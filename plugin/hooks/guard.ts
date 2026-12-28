@@ -25,6 +25,7 @@ import {
   endedTasks,
   familyOf,
   instructionsText,
+  lastingTasks,
   isWrittenByPerson,
   levelOf,
   notRunText,
@@ -169,7 +170,7 @@ export async function onTool($: $, input: unknown, agentId: string | undefined) 
   const refusals = refusalsOf(ask, now, thresholds)
   if (refusals.length > 0) return { deny: refusalText(refusals) }
   await patch($, { pending: { ...ask, files: null } })
-  return { result: acceptedText(ask) }
+  return { result: acceptedText(ask, lastingTasks(now.tasks)) }
 }
 
 // ---- Running it ----
@@ -196,13 +197,14 @@ export async function turnEnded($: $, reason: string) {
 }
 
 async function run($: $) {
-  const blockers = blockersOf(await situation($))
+  const now = await situation($)
+  const blockers = blockersOf(now)
   // Read last: a prompt of the person meanwhile drops the request.
   const { pending } = await read($, watch)
   if (!pending || isTurnRunning || isCompacting) return
   if (blockers.length > 0) return giveUp($, pending, blockers.join(' Also, '))
   const before = last
-  const ran = await compact($, pending.note)
+  const ran = await compact($, instructionsText(pending.note, lastingTasks(now.tasks)))
   // A turn came first: the person's drops the request, any other is waited for.
   if (ran === 'turn') return hasPersonWritten ? drop($, 'a prompt of the person came first.') : undefined
   if (ran !== null) return giveUp($, pending, ran.failure)
@@ -212,11 +214,11 @@ async function run($: $) {
 }
 
 // The compaction itself: null once it ran, `turn` when one runs, or why it failed.
-async function compact($: $, note: string): Promise<null | 'turn' | { failure: string }> {
+async function compact($: $, instructions: string): Promise<null | 'turn' | { failure: string }> {
   isCompacting = true
   hasPersonWritten = false
   try {
-    const { skip } = await $.session.compact({ instructions: instructionsText(note) })
+    const { skip } = await $.session.compact({ instructions })
     return skip === undefined ? null : { failure: skip }
   } catch (err) {
     // A queued prompt makes the session busy before its turn starts.
