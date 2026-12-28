@@ -20,6 +20,8 @@ type World = {
   /** Why the engine skips the compaction, or what runs as it is asked. */
   skip?: string
   onCompact?: () => unknown
+  /** What runs while the compactions are being published. */
+  onPublish?: () => unknown
   /** Why the engine refuses a prompt. */
   refuses?: string
   /** The store takes nothing and gives nothing. */
@@ -56,8 +58,9 @@ const engine = (on: any, world: World = {}) => {
     if (e.plugin === 'context-guard') return { value: { value: state[e.key], version: state[e.key] === undefined ? 0 : version } }
     return next(e)
   })
-  on('state.set', (_: any, e: any, next: any) => {
+  on('state.set', async (_: any, e: any, next: any) => {
     if (e.plugin !== 'context-guard') return next(e)
+    if (e.key === 'compactions') await w.onPublish?.()
     state[e.key] = e.value
     version += 1
     return { value: { isSet: true, version } }
@@ -604,6 +607,19 @@ test('a conversation left right after its compaction has it measured once resume
   await request($)
   expect(published()).toMatchObject([{ at: NOW, tokensBefore: 200_000, tokensAfter: 48_000, modelAfter: OPUS }])
   expect(published()).toEqual(traces())
+})
+
+test('a conversation left while its compaction is being published still has it stored', async ($, on) => {
+  const world = engine(on)
+  const { w, clock, traces } = world
+  await start($)
+  w.onPublish = async () => {
+    w.onPublish = undefined
+    await swap($, world, 's2')
+  }
+  await compactingTurn($, clock)
+  expect(w.onPublish).toBeUndefined()
+  expect(traces()).toMatchObject([{ at: NOW, session: 's1', tokensBefore: 200_000 }])
 })
 
 test('a compaction whose response was missed is not given the size of a later one', async ($, on) => {

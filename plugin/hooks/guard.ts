@@ -151,8 +151,10 @@ export function forget() {
 /** `session.load`, once it ran. */
 export async function loaded($: $) {
   if (!isOn) return
+  const waiting = unmeasured
   forget()
-  await enter($)
+  // A rewind stays in the conversation: its last compaction still waits for a response.
+  if (!(await enter($))) unmeasured = waiting
 }
 
 // ---- The tool ----
@@ -384,11 +386,12 @@ async function record($: $, c: Pick<ContextGuardCompaction, 'by' | 'mod' | 'note
   toldLevel = 0
   const [at, session, cwd] = await Promise.all([$.clock.now(), $.session.id(), $.session.cwd()])
   const trace: ContextGuardCompaction = { at, session, cwd, ...c, tokensBefore: before.tokens, tokensAfter: null, modelBefore: before.model, modelAfter: null }
-  unmeasured = { key: `${PREFIX}${at}:${session}`, trace }
+  const key = `${PREFIX}${at}:${session}`
+  unmeasured = { key, trace }
   $.ui.log(ranText(trace))
   await update($, compactions, all => [...all, trace])
   // A store that does not take it costs the trace, never the work that resumes.
-  await $.store.set(unmeasured.key, trace).catch(() => undefined)
+  await $.store.set(key, trace).catch(() => undefined)
 }
 
 async function measure($: $) {
