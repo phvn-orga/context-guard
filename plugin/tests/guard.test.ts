@@ -22,6 +22,8 @@ type World = {
   onCompact?: () => unknown
   /** Why the engine refuses a prompt. */
   refuses?: string
+  /** The store takes nothing and gives nothing. */
+  isStoreBroken?: boolean
 }
 
 // Stands for the engine beneath the mod: what it measures, runs and keeps.
@@ -61,9 +63,16 @@ const engine = (on: any, world: World = {}) => {
     return { value: { isSet: true, version } }
   })
   on('store.get', (_: any, e: any) => ({ value: store[e.key] }))
-  on('store.set', (_: any, e: any) => ((store[e.key] = e.value), { value: undefined }))
+  on('store.set', (_: any, e: any) => {
+    if (w.isStoreBroken) throw new Error('full')
+    store[e.key] = e.value
+    return { value: undefined }
+  })
   on('store.delete', (_: any, e: any) => (delete store[e.key], { value: undefined }))
-  on('store.keys', () => ({ value: Object.keys(store) }))
+  on('store.keys', () => {
+    if (w.isStoreBroken) throw new Error('unreadable')
+    return { value: Object.keys(store) }
+  })
   on('session.append', (_: any, e: any, next: any) => (seen.told.push(e.message.content[0].text), next(e)))
   on('ui.log', (_: any, e: any) => (seen.logged.push(e.text), { value: undefined }))
   on('session.compact', async (_: any, e: any) => {
@@ -104,6 +113,7 @@ const engine = (on: any, world: World = {}) => {
     steps,
     setSession: (id: string) => (session = id),
     traces: () => Object.values(store) as ContextGuardCompaction[],
+    published: () => state.compactions as ContextGuardCompaction[],
   }
 }
 
@@ -532,12 +542,99 @@ test('the store keeps the latest 200 compactions', async ($, on) => {
   expect(store.other).toBe(1)
 })
 
+// ---- What other mods read: the compactions of the conversation ----
+
+const stored = (...traces: ContextGuardCompaction[]) => Object.fromEntries(traces.map(t => [`compaction:${t.at}:${t.session}`, t]))
+// A /clear or a resume, met at the next prompt: the kit cannot raise
+// `session.load`, whose `{ id }` only the engine answers, and both enter the
+// conversation the same way. Its size is unknown before its first response.
+const swap = async ($: any, { w, setSession }: { w: World; setSession: (id: string) => string }, id: string) => {
+  setSession(id)
+  w.tokens = undefined
+  await typed($, 'hello')
+}
+const EARLIER = { ...trace(NOW - 2000), tokensBefore: 310_000, tokensAfter: 40_000 }
+const LATER = { ...trace(NOW - 1000), tokensBefore: 290_000, tokensAfter: 52_000 }
+const ELSEWHERE = { ...trace(NOW - 1500), session: 's9' }
+
+test('a compaction is published as it is recorded, then with what the next response measures', async ($, on) => {
+  const { w, clock, steps, traces, published } = engine(on)
+  await start($)
+  expect(published()).toEqual([])
+  await compactingTurn($, clock, { next: 'go on' })
+  expect(published()).toMatchObject([{ at: NOW, session: 's1', by: 'agent', note: 'the decisions', next: 'go on', tokensBefore: 200_000, tokensAfter: null, modelAfter: null }])
+  expect(published()).toEqual(traces())
+  w.model = 'claude-haiku-5-5'
+  steps.push({ size: 48_000 })
+  await request($)
+  expect(published()).toMatchObject([{ at: NOW, tokensAfter: 48_000, modelAfter: 'claude-haiku-5-5' }])
+  expect(published()).toEqual(traces())
+})
+
+test('a session started on a resumed conversation publishes its own compactions, the oldest first', async ($, on) => {
+  const { clock, setSession, published } = engine(on, { store: stored(LATER, ELSEWHERE, EARLIER) })
+  setSession('s0')
+  await start($)
+  expect(published()).toEqual([EARLIER, LATER])
+  await compactingTurn($, clock)
+  expect(published()).toMatchObject([EARLIER, LATER, { at: NOW, session: 's0' }])
+})
+
+test('a /clear empties them, and a resume brings them back', async ($, on) => {
+  const world = engine(on)
+  const { clock, traces, published } = world
+  await start($)
+  await compactingTurn($, clock)
+  expect(published()).toHaveLength(1)
+  await swap($, world, 's2')
+  expect(published()).toEqual([])
+  await swap($, world, 's1')
+  expect(published()).toHaveLength(1)
+  expect(published()).toEqual(traces())
+})
+
+test('a conversation left right after its compaction has it measured once resumed', async ($, on) => {
+  const world = engine(on)
+  const { clock, steps, traces, published } = world
+  await start($)
+  await compactingTurn($, clock)
+  await swap($, world, 's2')
+  await swap($, world, 's1')
+  steps.push({ size: 48_000 })
+  await request($)
+  expect(published()).toMatchObject([{ at: NOW, tokensBefore: 200_000, tokensAfter: 48_000, modelAfter: OPUS }])
+  expect(published()).toEqual(traces())
+})
+
+test('a compaction whose response was missed is not given the size of a later one', async ($, on) => {
+  const missed = { ...LATER, tokensAfter: null }
+  const { steps, setSession, published } = engine(on, { tokens: 180_000, store: stored(missed) })
+  setSession('s0')
+  await start($)
+  steps.push({ size: 190_000 })
+  await request($)
+  expect(published()).toEqual([missed])
+})
+
+test('a store that fails keeps neither the tool, nor the work that resumes, nor the publication from going on', async ($, on) => {
+  const { seen, clock, steps, published } = engine(on, { isStoreBroken: true })
+  await start($)
+  expect(seen.registered).toContain('compact')
+  expect(published()).toEqual([])
+  await compactingTurn($, clock, { next: 'go on' })
+  expect(seen.submitted).toHaveLength(1)
+  steps.push({ size: 48_000 })
+  await request($)
+  expect(published()).toMatchObject([{ at: NOW, tokensAfter: 48_000 }])
+})
+
 // ---- Where nobody is at the prompt ----
 
 test('in a session nobody is at, the mod adds no tool and tells nothing', async ($, on) => {
-  const { seen } = engine(on)
+  const { seen, published } = engine(on)
   await start($, false)
   await typed($, 'hello')
   expect(seen.contexts).toEqual([undefined])
   expect(seen.registered).toEqual([])
+  expect(published()).toBeUndefined()
 })

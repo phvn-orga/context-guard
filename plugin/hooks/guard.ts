@@ -59,6 +59,8 @@ const askedModel = atom({ plugin: 'context-guard', key: 'askedModel' } as const,
 // Change the tag when the fields change: a value an earlier version stored outlives a reload.
 const EMPTY: ContextGuardWatch = { session: null, pending: null, tasks: [] }
 const watch = atom({ plugin: 'context-guard', key: 'watch' } as const, EMPTY, { shape: 'watch-1' })
+// Plain too: other mods show it.
+const compactions = atom({ plugin: 'context-guard', key: 'compactions' } as const, [] as ContextGuardCompaction[])
 
 function patch($: $, change: Partial<ContextGuardWatch>) {
   return update($, watch, w => ({ ...w, ...change }))
@@ -117,7 +119,8 @@ export async function start($: $, isInteractive: boolean) {
   isOn = isInteractive
   if (!isOn) return
   isTurnRunning = (await $.session.info()).state?.status === 'busy'
-  await enter($)
+  // A reload stays in the conversation, whose compactions are read back all the same.
+  if (!(await enter($))) await publish($)
   // A resumed conversation, or a reload: its size is known before the first response.
   last = { ...last, tokens: await sizeNow($) }
   await $.tool.register({ ...TOOL, isDeferred: false })
@@ -128,11 +131,14 @@ export async function start($: $, isInteractive: boolean) {
 }
 
 // Another conversation (a /clear, a resume) starts over, but for the background tasks, which go on.
-async function enter($: $) {
+// False when it is still the same one.
+async function enter($: $): Promise<boolean> {
   const id = await $.session.id()
-  if ((await read($, watch)).session === id) return
+  if ((await read($, watch)).session === id) return false
   forget()
   await patch($, { session: id, pending: null })
+  await publish($)
+  return true
 }
 
 /** The rows were swapped (a /clear, a resume, a rewind): the size known is not theirs. */
@@ -380,6 +386,7 @@ async function record($: $, c: Pick<ContextGuardCompaction, 'by' | 'mod' | 'note
   const trace: ContextGuardCompaction = { at, session, cwd, ...c, tokensBefore: before.tokens, tokensAfter: null, modelBefore: before.model, modelAfter: null }
   unmeasured = { key: `${PREFIX}${at}:${session}`, trace }
   $.ui.log(ranText(trace))
+  await update($, compactions, all => [...all, trace])
   // A store that does not take it costs the trace, never the work that resumes.
   await $.store.set(unmeasured.key, trace).catch(() => undefined)
 }
@@ -388,7 +395,19 @@ async function measure($: $) {
   if (unmeasured === null || last.tokens === null) return
   const { key, trace } = unmeasured
   unmeasured = null
-  await $.store.set(key, { ...trace, tokensAfter: last.tokens, modelAfter: last.model })
+  const measured = { ...trace, tokensAfter: last.tokens, modelAfter: last.model }
+  await update($, compactions, all => all.map(c => (c.at === trace.at ? measured : c)))
+  await $.store.set(key, measured).catch(() => undefined)
+}
+
+// The conversation's compactions, read back from the store: none when it cannot be read.
+async function publish($: $) {
+  const id = await $.session.id()
+  const traces = (await readTraces($, id).catch(() => [])).sort((a, b) => a.trace.at - b.trace.at)
+  await update($, compactions, () => traces.map(t => t.trace))
+  // No response since the last one: the next measures it.
+  const latest = traces.at(-1)
+  if (latest?.trace.tokensAfter === null && (await sizeNow($)) === null) unmeasured = latest
 }
 
 // A compaction this mod did not run: the size known is gone. `who`: who asked, when no command told.
@@ -413,9 +432,12 @@ export async function idle($: $) {
   if ((await read($, watch)).pending?.files && !isTurnRunning) $.clock.after(0, () => void run($).catch(() => undefined))
 }
 
-async function readTraces($: $): Promise<{ key: string; trace: ContextGuardCompaction }[]> {
-  const keys = (await $.store.keys()).filter(key => key.startsWith(PREFIX))
-  return Promise.all(keys.map(async key => ({ key, trace: (await $.store.get(key)) as ContextGuardCompaction })))
+// Of every conversation, or of one.
+async function readTraces($: $, session?: string): Promise<{ key: string; trace: ContextGuardCompaction }[]> {
+  const keys = (await $.store.keys()).filter(key => key.startsWith(PREFIX) && (session === undefined || key.endsWith(`:${session}`)))
+  const traces = await Promise.all(keys.map(async key => ({ key, trace: (await $.store.get(key)) as ContextGuardCompaction | undefined })))
+  // Another session may have purged one meanwhile.
+  return traces.filter((t): t is { key: string; trace: ContextGuardCompaction } => t.trace !== undefined)
 }
 
 async function purge($: $) {
