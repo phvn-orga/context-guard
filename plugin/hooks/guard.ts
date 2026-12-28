@@ -32,12 +32,14 @@ import {
   openTopicsFrom,
   ranText,
   refusalText,
+  resumeAfterPersonText,
   refusalsOf,
   sizeText,
   stillRunning,
   taskOf,
   thresholdsFrom,
   tracesText,
+  withinWindow,
 } from './rules'
 import type { Situation, Thresholds } from './rules'
 
@@ -77,6 +79,9 @@ let isTurnRunning = false
 // A compaction of this mod is under way, and the person sent a prompt since it was asked of the engine.
 let isCompacting = false
 let hasPersonWritten = false
+// A prompt of the person is dropping the request, and the person pressed Stop since the compaction was asked for.
+let isDropping = false
+let isStopped = false
 // The size and the model of the main thread's last response; a null size: none yet, or none since a compaction.
 let last: { tokens: number | null; model: string | null } = { tokens: null, model: null }
 // The level of the last size the agent was told: a long turn is told again only past the next threshold.
@@ -95,6 +100,11 @@ async function sizeNow($: $): Promise<number | null> {
   return (await $.session.usage()).context.tokens ?? null
 }
 
+// The thresholds for the model that runs.
+async function thresholdsNow($: $): Promise<Thresholds> {
+  return withinWindow(thresholds, (await $.session.usage()).context.window)
+}
+
 /** A row the agent reads and the person does not see; it rides the next request. */
 function tell($: $, text: string) {
   return $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } })
@@ -108,6 +118,8 @@ export async function start($: $, isInteractive: boolean) {
   if (!isOn) return
   isTurnRunning = (await $.session.info()).state?.status === 'busy'
   await enter($)
+  // A resumed conversation, or a reload: its size is known before the first response.
+  last = { ...last, tokens: await sizeNow($) }
   await $.tool.register({ ...TOOL, isDeferred: false })
   await $.command.register({ name: 'context-guard', description: 'Lists the latest compactions: who asked, the size and the model before and after, the note' })
   void purge($).catch(() => undefined)
@@ -156,9 +168,9 @@ async function situation($: $): Promise<Situation> {
 
 // The model the main thread runs on: what auto-model sends its requests out
 // with when it is there, since the response that makes the call has not ended.
-async function currentModel($: $) {
+async function modelNow($: $) {
   const picker = await $.state.get({ plugin: 'auto-model', key: 'picker' }).then(r => r.value as any, () => undefined)
-  return familyOf(picker?.value?.applied?.model) ?? familyOf(last.model)
+  return { current: familyOf(picker?.value?.applied?.model) ?? familyOf(last.model), canChangeModel: Boolean(picker) }
 }
 
 /** The agent's call. */
@@ -166,8 +178,8 @@ export async function onTool($: $, input: unknown, agentId: string | undefined) 
   if (agentId !== undefined) return { deny: `${TOOL.name} is the main thread's: a subagent's context goes with it.` }
   const ask = askFrom(input)
   if ('error' in ask) return { deny: ask.error }
-  const now = { ...(await situation($)), tokens: await sizeNow($), current: await currentModel($) }
-  const refusals = refusalsOf(ask, now, thresholds)
+  const now = { ...(await situation($)), tokens: await sizeNow($), ...(await modelNow($)) }
+  const refusals = refusalsOf(ask, now, await thresholdsNow($))
   if (refusals.length > 0) return { deny: refusalText(refusals) }
   await patch($, { pending: { ...ask, files: null } })
   return { result: acceptedText(ask, lastingTasks(now.tasks)) }
@@ -187,11 +199,13 @@ export async function turnEnded($: $, reason: string) {
   if (!isOn) return
   const { pending } = await read($, watch)
   if (!pending) return
-  if (reason !== 'answer') {
+  if (reason === 'aborted') {
     await drop($, 'the turn was cut short.')
     return
   }
-  if (pending.files === null) await patch($, { pending: { ...pending, files } })
+  const written = files
+  // Off the state as it stands: a prompt of the person may have dropped the request meanwhile.
+  await update($, watch, w => (w.pending?.files === null ? { ...w, pending: { ...w.pending, files: written } } : w))
   // The engine compacts between two turns only, out of this hook.
   $.clock.after(0, () => void run($).catch(() => undefined))
 }
@@ -201,32 +215,44 @@ async function run($: $) {
   const blockers = blockersOf(now)
   // Read last: a prompt of the person meanwhile drops the request.
   const { pending } = await read($, watch)
-  if (!pending || isTurnRunning || isCompacting) return
+  if (!pending || isTurnRunning || isCompacting || isDropping) return
   if (blockers.length > 0) return giveUp($, pending, blockers.join(' Also, '))
   const before = last
   const ran = await compact($, instructionsText(pending.note, lastingTasks(now.tasks)))
   // A turn came first: the person's drops the request, any other is waited for.
   if (ran === 'turn') return hasPersonWritten ? drop($, 'a prompt of the person came first.') : undefined
+  if (ran === 'stopped') return drop($, 'the person stopped it.')
   if (ran !== null) return giveUp($, pending, ran.failure)
-  await patch($, { pending: null })
+  const { next } = pending
   await record($, { by: 'agent', note: pending.note, next: pending.next, asked: pending.asked, files: pending.files ?? [] }, before)
-  await resume($, pending.asked, pending.next)
+  await resume($, pending.asked, next !== null && hasPersonWritten ? resumeAfterPersonText(next) : next)
 }
 
-// The compaction itself: null once it ran, `turn` when one runs, or why it failed.
-async function compact($: $, instructions: string): Promise<null | 'turn' | { failure: string }> {
+// The compaction itself: null once it ran, `turn` when one runs, `stopped` by the person, or why it failed.
+async function compact($: $, instructions: string): Promise<null | 'turn' | 'stopped' | { failure: string }> {
   isCompacting = true
   hasPersonWritten = false
+  isStopped = false
   try {
     const { skip } = await $.session.compact({ instructions })
-    return skip === undefined ? null : { failure: skip }
+    if (skip !== undefined) return isStopped ? 'stopped' : { failure: skip }
+    // Before anything else hears of it: neither the size nor the request may be taken again.
+    last = { ...last, tokens: null }
+    await patch($, { pending: null })
+    return null
   } catch (err) {
+    if (isStopped || (err as Error)?.name === 'AbortError') return 'stopped'
     // A queued prompt makes the session busy before its turn starts.
     if (isTurnRunning || (await $.session.info()).state?.status === 'busy') return 'turn'
     return { failure: err instanceof Error ? err.message : String(err) }
   } finally {
     isCompacting = false
   }
+}
+
+/** `session.stop`: the person took over. */
+export function stopped() {
+  isStopped = true
 }
 
 async function drop($: $, why: string) {
@@ -237,7 +263,14 @@ async function drop($: $, why: string) {
 // What auto-model reads of a prompt that resumes the work is written before it.
 async function resume($: $, asked: ContextGuardAskedModel | null, text: string | null) {
   await update($, askedModel, () => asked)
-  if (text !== null) await $.prompt.submit({ text })
+  if (text === null) return
+  const refusal = await $.prompt.submit({ text }).then(
+    r => r.drop,
+    err => (err instanceof Error ? err.message : String(err)),
+  )
+  if (refusal === undefined) return
+  $.ui.log(`context-guard: the work did not resume (${refusal}). Send any prompt to go on.`)
+  await tell($, `This prompt of yours was refused, so the work did not resume: ${text}`)
 }
 
 // The compaction did not run: the agent, which ended its turn for it, goes on
@@ -254,28 +287,44 @@ async function giveUp($: $, pending: ContextGuardPending, why: string) {
  * `prompt.submit`: what the agent reads beside the prompt, the size of its
  * context and what became of the compaction it asked for.
  */
-export async function onPrompt($: $, e: any): Promise<string[]> {
-  if (!isOn) return []
+export async function onPrompt($: $, e: any): Promise<{ lines: string[]; dropped: ContextGuardPending | null }> {
+  if (!isOn) return { lines: [], dropped: null }
+  const isBefore = isWrittenByPerson(e) && !isCompacting
+  if (isWrittenByPerson(e)) hasPersonWritten = true
+  if (isBefore) isDropping = true
+  try {
+    return await readPrompt($, e, isBefore)
+  } finally {
+    if (isBefore) isDropping = false
+  }
+}
+
+/** The prompt that dropped a request was itself refused: the request stands again. */
+export async function restore($: $, dropped: ContextGuardPending) {
+  await update($, watch, w => ({ ...w, pending: w.pending ?? dropped }))
+  if (!isTurnRunning) $.clock.after(0, () => void run($).catch(() => undefined))
+}
+
+async function readPrompt($: $, e: any, isBefore: boolean) {
   await enter($)
   // auto-model sends the prompt it held right after the compaction the person accepted.
   await notice($, e.origin?.kind === 'plugin' && e.origin.name === 'auto-model' ? { by: 'mod', mod: 'auto-model' } : { by: 'unknown' })
   const ended = e.origin?.kind === 'task-notification' ? endedTasks(e.text) : []
   if (ended.length > 0) await endTasks($, ended)
   const lines: string[] = []
-  if (isWrittenByPerson(e)) {
-    hasPersonWritten = true
-    if (!isCompacting && (await read($, watch)).pending) {
-      await patch($, { pending: null })
-      lines.push(DROPPED_TEXT)
-    }
+  const dropped = isBefore ? (await read($, watch)).pending : null
+  if (dropped) {
+    await patch($, { pending: null })
+    lines.push(DROPPED_TEXT)
   }
   // During a compaction, the size is the one before it, and the prompt goes after.
   const tokens = isCompacting || commanded ? null : await sizeNow($)
   if (tokens !== null) {
-    toldLevel = levelOf(tokens, thresholds)
-    lines.push(sizeText(tokens, thresholds))
+    const limits = await thresholdsNow($)
+    toldLevel = levelOf(tokens, limits)
+    lines.push(sizeText(tokens, limits))
   }
-  return lines
+  return { lines, dropped }
 }
 
 // ---- Requests ----
@@ -294,10 +343,11 @@ export async function stepEnded($: $, model: string | undefined, goesOn: boolean
   last = { tokens, model: model ?? last.model }
   await measure($)
   if (tokens === null) return
-  const level = levelOf(tokens, thresholds)
+  const limits = await thresholdsNow($)
+  const level = levelOf(tokens, limits)
   if (level <= toldLevel || !goesOn) return
   toldLevel = level
-  await tell($, sizeText(tokens, thresholds))
+  await tell($, sizeText(tokens, limits))
 }
 
 // ---- Tool calls: the files the turn writes, the background tasks ----
@@ -344,6 +394,8 @@ async function measure($: $) {
 // A compaction this mod did not run: the size known is gone. `who`: who asked, when no command told.
 async function notice($: $, who: { by: ContextGuardAsker; mod?: string }) {
   if (last.tokens === null || isCompacting || (await sizeNow($)) !== null) return
+  // Another call may have recorded it meanwhile.
+  if (last.tokens === null || isCompacting) return
   const asker = commanded ?? { ...who, note: '' }
   commanded = null
   await record($, { ...asker, next: null, asked: null, files: [] }, last)
@@ -354,9 +406,11 @@ export function compactCommanded(e: { args?: string; origin?: { kind: string; na
   commanded = { ...(e.origin?.kind === 'plugin' ? { by: 'mod', mod: e.origin.name } : { by: 'person' }), note: e.args ?? '' }
 }
 
-/** The session is idle: a `/compact` has ended. */
+/** The session is idle: a `/compact` has ended, and a request it or a queued prompt held back can run. */
 export async function idle($: $) {
-  if (isOn && commanded) await notice($, { by: 'unknown' })
+  if (!isOn) return
+  if (commanded) await notice($, { by: 'unknown' })
+  if ((await read($, watch)).pending?.files && !isTurnRunning) $.clock.after(0, () => void run($).catch(() => undefined))
 }
 
 async function readTraces($: $): Promise<{ key: string; trace: ContextGuardCompaction }[]> {

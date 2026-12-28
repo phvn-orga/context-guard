@@ -20,6 +20,8 @@ type World = {
   /** Why the engine skips the compaction, or what runs as it is asked. */
   skip?: string
   onCompact?: () => unknown
+  /** Why the engine refuses a prompt. */
+  refuses?: string
 }
 
 // Stands for the engine beneath the mod: what it measures, runs and keeps.
@@ -73,11 +75,12 @@ const engine = (on: any, world: World = {}) => {
   })
   // The command answers before its compaction has run.
   on('command.run', { command: 'compact' }, () => ({ text: '' }))
+  on('session.stop', (_: any, e: any) => ({ isTurnRunning: e.isTurnRunning }))
   on('session.state', (_: any, e: any) => ({ status: e.status }))
   on('prompt.submit', (_: any, e: any) => {
     if (e.origin?.kind === 'plugin' && e.origin.name === 'context-guard') seen.submitted.push({ text: e.text, askedModel: state.askedModel })
     else seen.contexts.push(e.context)
-    return { text: e.text }
+    return w.refuses ? { drop: w.refuses } : { text: e.text }
   })
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
   on('turn.start', (_: any, e: any) => ({ turnId: e.turnId }))
@@ -320,6 +323,83 @@ test('a compaction the engine does not run, or one a subagent started since woul
   expect(seen.compactions).toHaveLength(1)
   expect(seen.submitted[1]?.text).toContain('did not run: a subagent still runs (find callers)')
   expect(traces()).toEqual([])
+})
+
+test('a refused prompt of the person leaves the request standing', async ($, on) => {
+  const { w, seen, clock } = engine(on)
+  await start($)
+  await begin($)
+  await ask($, { next: 'write the tests' })
+  await end($)
+  w.refuses = 'blocked'
+  await typed($, 'wait')
+  w.refuses = undefined
+  await clock.settle()
+  expect(seen.compactions).toHaveLength(1)
+  expect(seen.submitted.map(s => s.text)).toEqual(['write the tests'])
+})
+
+test('what the person writes during the compaction comes before the plan that resumes', async ($, on) => {
+  const { w, seen, clock } = engine(on)
+  await start($)
+  w.onCompact = () => typed($, 'stop, keep the old module')
+  await compactingTurn($, clock, { next: 'delete the old module' })
+  expect(seen.submitted[0]?.text).toContain('Do it only if it still agrees with what they said')
+})
+
+test('a compaction the person stops does not start the agent again', async ($, on) => {
+  const { w, seen, clock } = engine(on)
+  await start($)
+  w.onCompact = async () => {
+    await $.session.stop({ isTurnRunning: false } as any)
+    throw new Error('stopped')
+  }
+  await compactingTurn($, clock, { next: 'write the tests' })
+  expect(seen.submitted).toEqual([])
+  expect(seen.told.at(-1)).toContain('the person stopped it')
+})
+
+test('an API error at the end of the turn still compacts and resumes', async ($, on) => {
+  const { seen, clock } = engine(on)
+  await start($)
+  await begin($)
+  await ask($, { next: 'write the tests' })
+  await end($, 'error')
+  await clock.settle()
+  expect(seen.submitted.map(s => s.text)).toEqual(['write the tests'])
+})
+
+test('a resuming prompt that is refused is said to the person and to the agent', async ($, on) => {
+  const { w, seen, clock } = engine(on)
+  await start($)
+  w.refuses = 'a Stop stands'
+  await compactingTurn($, clock, { next: 'write the tests' })
+  expect(seen.logged.at(-1)).toContain('the work did not resume (a Stop stands)')
+  expect(seen.told.at(-1)).toContain('write the tests')
+})
+
+test('a request held back by something other than a turn runs once the session is idle', async ($, on) => {
+  const { w, seen, clock } = engine(on, { onCompact: TURN_FIRST })
+  await start($)
+  await begin($)
+  await ask($, { next: 'write the tests' })
+  w.status = 'busy'
+  await end($)
+  await clock.settle()
+  w.onCompact = undefined
+  w.status = 'idle'
+  await $.session.state({ status: 'idle' } as any)
+  await clock.settle()
+  expect(seen.submitted.map(s => s.text)).toEqual(['write the tests'])
+})
+
+test('a compaction heard twice at once is recorded once, and a resumed session knows its size', async ($, on) => {
+  const { w, traces } = engine(on)
+  await start($)
+  await $.command.run({ command: 'compact', args: 'keep the plan', origin: { kind: 'composer' } } as any)
+  w.tokens = undefined
+  await Promise.all([$.session.state({ status: 'idle' } as any), typed($, 'go on')])
+  expect(traces()).toMatchObject([{ by: 'person', tokensBefore: 200_000 }])
 })
 
 // ---- The size, told ----

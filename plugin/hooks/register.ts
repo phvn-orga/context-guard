@@ -4,7 +4,7 @@
 
 import type { Register } from 'claude-code'
 
-import { compactCommanded, forget, idle, listTraces, loaded, onPrompt, onTool, readOptions, start, stepEnded, stepStarts, toolEnded, turnEnded, turnStarted } from './guard'
+import { compactCommanded, forget, idle, listTraces, loaded, onPrompt, onTool, readOptions, restore, start, stepEnded, stepStarts, stopped, toolEnded, turnEnded, turnStarted } from './guard'
 
 export const register: Register = (on, options) => {
   readOptions(options)
@@ -32,8 +32,10 @@ export const register: Register = (on, options) => {
   }).catch(($, e, next) => next(e))
 
   on('prompt.submit', async ($, e, next) => {
-    const lines = await onPrompt($, e).catch(() => [])
-    return next(lines.length > 0 ? { ...e, context: [...(e.context ?? []), ...lines] } : e)
+    const { lines, dropped } = await onPrompt($, e).catch(() => ({ lines: [], dropped: null }))
+    const r = await next(lines.length > 0 ? { ...e, context: [...(e.context ?? []), ...lines] } : e)
+    if (r.drop !== undefined && dropped) await restore($, dropped).catch(() => undefined)
+    return r
   }).catch(($, e, next) => next(e))
 
   on('turn.start', ($, e, next) => {
@@ -59,6 +61,11 @@ export const register: Register = (on, options) => {
     compactCommanded(e)
     return next(e)
   }).catch(($, e, next) => next(e))
+
+  on('session.stop', ($, e, next) => {
+    stopped()
+    return next(e)
+  })
 
   on('session.state', { status: 'idle' }, async ($, e, next) => {
     await idle($).catch(() => undefined)

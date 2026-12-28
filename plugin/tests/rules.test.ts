@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import type { ContextGuardCompaction, ContextGuardTask } from '../types'
-import { TOOL, askFrom, endedTasks, instructionsText, isWrittenByPerson, openTopicsFrom, ranText, refusalsOf, sizeText, stillRunning, taskOf, thresholdsFrom, tracesText } from '../hooks/rules'
+import { TOOL, askFrom, endedTasks, instructionsText, isWrittenByPerson, openTopicsFrom, ranText, refusalsOf, sizeText, stillRunning, taskOf, thresholdsFrom, tracesText, withinWindow } from '../hooks/rules'
 import type { Ask, Situation, TopicView } from '../hooks/rules'
 
 const NOW = 1_800_000_000_000
@@ -12,6 +12,20 @@ test('the thresholds come from the options, 150k and 300k without them, never th
   expect(thresholdsFrom({ lowerThreshold: 100_000, upperThreshold: 200_000 })).toEqual({ lower: 100_000, upper: 200_000 })
   expect(thresholdsFrom({ lowerThreshold: 400_000 })).toEqual({ lower: 400_000, upper: 400_000 })
   expect(thresholdsFrom({ lowerThreshold: 0, upperThreshold: 'big' })).toEqual(T)
+})
+
+test('a small window brings both thresholds down, a large one leaves them', () => {
+  expect(withinWindow(T, 200_000)).toEqual({ lower: 100_000, upper: 150_000 })
+  expect(withinWindow(T, 1_000_000)).toEqual(T)
+})
+
+test('without auto-model, another model is no reason to compact a small context', () => {
+  expect(refusalsOf(on('haiku'), at({ tokens: 90_000, canChangeModel: false }), T)[0]).toContain('auto-model is not installed')
+})
+
+test('a remote subagent is followed, and blocks', () => {
+  const remote = taskOf('Agent', { description: 'port it' }, { status: 'remote_launched', taskId: 'r1' }, NOW)!
+  expect(refusalsOf(plain, at({ tasks: [remote] }), T)[0]).toContain('r1: port it')
 })
 
 test('the size line says what the size calls for, from each threshold on', () => {
@@ -35,7 +49,7 @@ test('a call is read, and refused when its note is empty or its model comes with
 })
 
 const topic = (label: string, model: TopicView['model'], questions: string[] = []): TopicView => ({ label, model, questions })
-const at = (over: Partial<Situation & { tokens: number | null; current: 'haiku' | 'sonnet' | 'opus' | null }> = {}) => ({ agents: [], tasks: [], isAsking: false, topics: [], tokens: 200_000, current: 'opus' as const, ...over })
+const at = (over: Partial<Situation & { tokens: number | null; current: 'haiku' | 'sonnet' | 'opus' | null; canChangeModel: boolean }> = {}) => ({ agents: [], tasks: [], isAsking: false, topics: [], tokens: 200_000, current: 'opus' as const, canChangeModel: true, ...over })
 const plain: Ask = { note: 'n', next: null, asked: null }
 const on = (model: 'haiku' | 'sonnet' | 'opus' | 'fable'): Ask => ({ note: 'n', next: 'x', asked: { model, reason: 'r' } })
 const task = (over: Partial<ContextGuardTask> = {}): ContextGuardTask => ({ id: 'b1', tool: 'Bash', description: 'the build', endsAt: null, ...over })
@@ -63,7 +77,7 @@ test('running subagents, workflows and waiting questions each refuse, all said a
   const said = refusalsOf(plain, at({ agents: ['find callers'], tasks: [task(), task({ id: 'w1', tool: 'Workflow', description: 'review' })], isAsking: true, topics: [topic('cache', 'opus', ['Redis or in memory?'])] }), T)
   expect(said).toHaveLength(4)
   expect(said[0]).toContain('a subagent still runs (find callers)')
-  expect(said[1]).toContain('a workflow still runs (w1: review)')
+  expect(said[1]).toContain('a workflow or a remote subagent still runs (w1: review)')
   expect(said[2]).toContain("a question is open on the person's screen")
   expect(said[3]).toContain('the topic "cache" (Redis or in memory?)')
 })

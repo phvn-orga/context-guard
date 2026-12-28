@@ -27,6 +27,9 @@ export const thresholdsFrom = (options: Readonly<Record<string, unknown>>): Thre
   return { lower, upper: Math.max(lower, read(options.upperThreshold, DEFAULTS.upper)) }
 }
 
+/** The thresholds held to the model's window, so that both are met before it is full. */
+export const withinWindow = (t: Thresholds, window: number): Thresholds => ({ lower: Math.min(t.lower, window * 0.5), upper: Math.min(t.upper, window * 0.75) })
+
 /** How many thresholds this size is over: 0, 1 or 2. */
 export const levelOf = (tokens: number, t: Thresholds): 0 | 1 | 2 => (tokens >= t.upper ? 2 : tokens >= t.lower ? 1 : 0)
 
@@ -106,7 +109,7 @@ export type Situation = {
 }
 
 // A workflow runs subagents, whose reports the work waits for; a command or a monitor may last as long as the session.
-const isWorkflow = (t: ContextGuardTask) => t.tool === 'Workflow'
+const isWorkflow = (t: ContextGuardTask) => t.tool === 'Workflow' || t.tool === 'Agent'
 const named = (tasks: readonly ContextGuardTask[]) => tasks.map(t => `${t.id}: ${t.description}`).join('; ')
 
 /** The background tasks a compaction does not wait for: the agent is told of them. */
@@ -118,14 +121,14 @@ export const blockersOf = (s: Situation): string[] => {
   const workflows = s.tasks.filter(isWorkflow)
   return [
     ...(s.agents.length ? [`${s.agents.length === 1 ? 'a subagent still runs' : `${s.agents.length} subagents still run`} (${s.agents.join('; ')}): wait for the report.`] : []),
-    ...(workflows.length ? [`a workflow still runs (${named(workflows)}): wait for its end.`] : []),
+    ...(workflows.length ? [`a workflow or a remote subagent still runs (${named(workflows)}): wait for its end.`] : []),
     ...(s.isAsking ? ['a question is open on the person\'s screen: wait for the answer.'] : []),
     ...questions.map(t => `a question waits for the person on the topic "${t.label}" (${t.questions.join('; ')}): the answer needs what was said before it.`),
   ]
 }
 
 /** Why a compaction is refused, each reason apart; empty when it is accepted. `current`: the model that runs. */
-export const refusalsOf = (ask: Ask, s: Situation & { tokens: number | null; current: ContextGuardFamily | null }, t: Thresholds): string[] => {
+export const refusalsOf = (ask: Ask, s: Situation & { tokens: number | null; current: ContextGuardFamily | null; canChangeModel: boolean }, t: Thresholds): string[] => {
   // The model that already runs is no change.
   const asked = ask.asked && ask.asked.model !== s.current ? ask.asked.model : null
   const isWeaker = asked !== null && s.current !== null && tierOf(asked) < tierOf(s.current)
@@ -133,8 +136,8 @@ export const refusalsOf = (ask: Ask, s: Situation & { tokens: number | null; cur
   return [
     ...blockersOf(s),
     ...above.map(x => `the open topic "${x.label}" calls for ${x.model}, above ${asked}: leave model out, or update the topic if its remaining work calls for less.`),
-    ...(asked === null && (s.tokens === null || s.tokens < t.lower)
-      ? [`the context holds ${s.tokens === null ? 'too little to be measured' : `${k(s.tokens)} tokens`}, under the ${k(t.lower)} from which a compaction pays: go on.`]
+    ...((asked === null || !s.canChangeModel) && (s.tokens === null || s.tokens < t.lower)
+      ? [`the context holds ${s.tokens === null ? 'too little to be measured' : `${k(s.tokens)} tokens`}, under the ${k(t.lower)} from which a compaction pays: go on.${asked !== null ? ' auto-model is not installed, so the model cannot change.' : ''}`]
       : []),
   ]
 }
@@ -157,12 +160,16 @@ export const instructionsText = (note: string, tasks: readonly ContextGuardTask[
 /** The prompt that resumes the work when the compaction did not run. */
 export const notRunText = (why: string, next: string | null): string => `The compaction you asked for did not run: ${why}${next === null ? '' : `\n\nWhat you had left to do: ${next}`}`
 
+/** The prompt that resumes the work when the person wrote during the compaction: their words may have changed the plan. */
+export const resumeAfterPersonText = (next: string): string =>
+  `Before the compaction, you had this left to do: ${next}\n\nThe person wrote since. Do it only if it still agrees with what they said.`
+
 export const DROPPED_TEXT = 'The compaction you asked for is dropped: this prompt came first. Ask again when it is due.'
 
 // ---- Background tasks ----
 
 // Which field of a tool's result holds the id of the task it left running.
-const TASK_ID: Record<string, string> = { Bash: 'backgroundTaskId', PowerShell: 'backgroundTaskId', Monitor: 'taskId', Workflow: 'taskId' }
+const TASK_ID: Record<string, string> = { Bash: 'backgroundTaskId', PowerShell: 'backgroundTaskId', Monitor: 'taskId', Workflow: 'taskId', Agent: 'taskId' }
 
 /** The background task a tool call left running, from its input and its result; null for none. */
 export const taskOf = (tool: string, input: Record<string, unknown>, result: unknown, now: number): ContextGuardTask | null => {

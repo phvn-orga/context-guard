@@ -26,6 +26,8 @@ Linux and Windows are both supported.
 | From 150k | Send research to subagents, compact between two topics |
 | From 300k | Finish the step under way, then compact |
 
+On a model with a smaller window, the thresholds come down to half and three quarters of it.
+
 ### The tool
 
 | Field | Content |
@@ -48,7 +50,7 @@ A prompt you send before the compaction starts goes first, and the compaction is
 
 ### Another model
 
-The mod does not change the model itself: it publishes the one asked for, and [auto-model](https://github.com/phvn-orga/auto-model) (0.4.0 or later) runs the work that resumes on it. Without auto-model, the model stays.
+The mod does not change the model itself: it publishes the one asked for, and [auto-model](https://github.com/phvn-orga/auto-model) (0.4.0 or later) runs the work that resumes on it. Without auto-model, the model stays, and asking for another one does not lift the lower threshold.
 
 ## Command
 
