@@ -226,6 +226,20 @@ test('a background command does not refuse: the agent and the summary are told, 
   expect(seen.compactions[0]).toContain('Still running in the background: b1: the build')
 })
 
+test('a task stopped from the terminal is heard from the message queue, with no prompt to carry its notification', async ($, on) => {
+  const { seen, clock, state } = engine(on)
+  await start($)
+  await begin($)
+  await $.tool.call({ tool: 'Bash', command: 'make', description: 'the build', run_in_background: true } as any)
+  const text = '<task-notification>\n<task-id>b1</task-id>\n<status>killed</status>\n</task-notification>'
+  await $.session.append({ message: { type: 'user', role: 'user', content: [{ type: 'text', text }] }, door: 'queue', origin: { kind: 'engine' }, uuid: 'q1' } as any)
+  expect(state.watch.value.tasks).toEqual([])
+  await ask($)
+  await end($)
+  await clock.settle()
+  expect(seen.compactions[0]).not.toContain('Still running')
+})
+
 test('a weaker model is refused while an open topic calls for more, read against the model auto-model runs the session on', async ($, on) => {
   const { w } = engine(on, { topics: [{ label: 'design', state: 'active', model: 'opus' }] })
   await start($)

@@ -373,6 +373,16 @@ export async function toolEnded($: $, e: any, r: any) {
   if (task) await update($, watch, w => ({ ...w, tasks: [...w.tasks, task] }))
 }
 
+/**
+ * A record of the message queue. A task the person stops from the terminal
+ * starts no turn: its notification is queued and never goes as a prompt.
+ */
+export async function queued($: $, content: readonly { type: string; text?: string }[]) {
+  if (!isOn) return
+  const ended = endedTasks(content.map(b => (b.type === 'text' ? b.text : '')).join('\n'))
+  if (ended.length > 0) await endTasks($, ended)
+}
+
 function endTasks($: $, ids: readonly unknown[]) {
   return update($, watch, w => ({ ...w, tasks: w.tasks.filter(t => !ids.includes(t.id)) }))
 }
