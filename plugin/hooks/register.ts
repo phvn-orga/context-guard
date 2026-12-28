@@ -4,7 +4,7 @@
 
 import type { Register } from 'claude-code'
 
-import { compactCommanded, forget, idle, listTraces, loaded, onPrompt, onTool, readOptions, restore, start, stepEnded, stepStarts, stopped, toolEnded, turnEnded, turnStarted } from './guard'
+import { compactCommanded, forget, idle, listTraces, loaded, onPrompt, onTool, queued, readOptions, restore, start, stepEnded, stepStarts, stopped, toolEnded, turnEnded, turnStarted } from './guard'
 
 export const register: Register = (on, options) => {
   readOptions(options)
@@ -35,6 +35,13 @@ export const register: Register = (on, options) => {
     const { lines, dropped } = await onPrompt($, e).catch(() => ({ lines: [], dropped: null }))
     const r = await next(lines.length > 0 ? { ...e, context: [...(e.context ?? []), ...lines] } : e)
     if (r.drop !== undefined && dropped) await restore($, dropped).catch(() => undefined)
+    return r
+  }).catch(($, e, next) => next(e))
+
+  // The matcher is needed: without one, a mod placed before this one that rewrites rows gets the hook skipped.
+  on('session.append', { door: 'queue' }, async ($, e, next) => {
+    const r = await next(e)
+    if (e.agentId === undefined) await queued($, e.message.content).catch(() => undefined)
     return r
   }).catch(($, e, next) => next(e))
 
