@@ -18,7 +18,7 @@ const tierOf = (model: ContextGuardFamily) => MODELS.indexOf(model)
 
 export type Thresholds = { lower: number; upper: number }
 
-const DEFAULTS: Thresholds = { lower: 150_000, upper: 300_000 }
+const DEFAULTS: Thresholds = { lower: 250_000, upper: 350_000 }
 
 /** The two thresholds from the options; an upper one under the lower one counts as equal to it. */
 export const thresholdsFrom = (options: Readonly<Record<string, unknown>>): Thresholds => {
@@ -38,13 +38,33 @@ const k = (tokens: number) => `${Math.round(tokens / 1000)}k`
 /** The tool's full name, as TOOL.name gives it under this plugin. */
 export const TOOL_FULL_NAME = 'mcp__context-guard__compact'
 
+// What a compaction costs, in input-token equivalents at the prices of Opus 5.6:
+// the summary written (output, 5 times an input token), then the new context and
+// the files read again (cache writes, twice one). Measured on two days of sessions.
+const TOKENS_AFTER = 80_000
+const TOKENS_REREAD = 34_000
+const COMPACTION_COST = 5_300 * 5 + 54_000 * 2 + TOKENS_REREAD * 2
+// A cache read, at the API price and at 0.3 times it: its weight in a subscription's usage limit is not published.
+const CACHE_READS = [0.05, 0.015] as const
+
+/** How many requests a compaction at this size takes to pay back, at each weight of a cache read; null when it never does. */
+export const paybackOf = (tokens: number): [number, number] | null => {
+  const saved = tokens - TOKENS_AFTER - TOKENS_REREAD
+  if (saved <= 0) return null
+  const [low, high] = CACHE_READS.map(read => Math.round((COMPACTION_COST + tokens * read) / (saved * read)))
+  return [low!, high!]
+}
+
 /** The line that tells the agent the size of its context, and what that size calls for. */
-export const sizeText = (tokens: number, t: Thresholds): string =>
-  [
+export const sizeText = (tokens: number, t: Thresholds): string => {
+  const payback = paybackOf(tokens)
+  const paid = payback ? ` A compaction pays back after about ${payback[0]} to ${payback[1]} more requests.` : ' At this size, a compaction costs more than it saves.'
+  return [
     `Context: ${k(tokens)} tokens.`,
-    `Context: ${k(tokens)} tokens, over ${k(t.lower)}. Send research to subagents when only its conclusion will be used, and compact between two topics (${TOOL_FULL_NAME}).`,
-    `Context: ${k(tokens)} tokens, over ${k(t.upper)}. Finish the step under way, then compact (${TOOL_FULL_NAME}).`,
+    `Context: ${k(tokens)} tokens, over ${k(t.lower)}. Send research to subagents when only its conclusion will be used.${paid} Compact (${TOOL_FULL_NAME}) between two topics, only when enough work remains, and not when the next step works on the files you have just read.`,
+    `Context: ${k(tokens)} tokens, over ${k(t.upper)}.${paid} Finish the step under way, then compact (${TOOL_FULL_NAME}).`,
   ][levelOf(tokens, t)]!
+}
 
 // ---- The tool ----
 
@@ -52,12 +72,12 @@ export const TOOL = {
   name: 'compact',
   description: [
     'Compacts this conversation: a summary takes the place of what was said so far, so that each request costs less. You decide when, without asking the person. It runs once your turn has ended; if something remains to do at once, the work then resumes by itself.',
-    'When: between two topics or two finished steps, never in the middle of one. The size of your context comes with each prompt, and says when it calls for a compaction.',
-    'note: all that has to survive, since it joins the summary and nothing else does: the decisions and why they were taken, the state of the work, what the person asked that still holds, and the references needed to go on (paths, branches, URLs, ids, commands). Write nothing elsewhere to prepare a compaction: no file, no CLAUDE.md, no memory, no issue, created or edited for the occasion. Work in progress stays where it already lives: the branch, the tracking item, the register of topics.',
-    'next: what you do right after, as an instruction to yourself. Leave it out when nothing remains to do at once: the session then waits for the person.',
+    'When: between two topics or two finished steps, never in the middle of one. The size of your context comes with each prompt, and says when it calls for a compaction and about how many requests one takes to pay back. Between the two thresholds, compact only when enough work remains for that, and not when the next step works on the files you have just read: you would read them again.',
+    'note: all that has to survive, since it joins the summary and nothing else does: the decisions and constraints that still hold and why, the state of the work, what the person asked that still holds, and the references needed to go on (paths, branches, URLs, ids, commands). It replaces the state an earlier summary gave: write it anew rather than adding to it, and leave out what is finished, unless what remains depends on it. Write nothing elsewhere to prepare a compaction: no file, no CLAUDE.md, no memory, no issue, created or edited for the occasion. Work in progress stays where it already lives: the branch, the tracking item, the register of topics.',
+    'next: what you do right after, as an instruction to yourself. Leave it out when nothing remains to do at once: the session then waits for the person. Such a call is refused under the upper threshold.',
     'model, with modelReason: only for a long run of work clearly above or below the model you run on, which you already know and start at once with next. The person is not asked, and a weaker model holds for that work only. Leave it out otherwise: the model stays. A short heavy task goes to a subagent on a stronger model instead.',
     'Rather than letting the context grow, send research to a subagent when only its conclusion will be used afterwards. Material you will work on stays in the session.',
-    'After the call, end your turn. The call is refused, with the reason, when the context is still small (unless you ask for another model), when a subagent or a workflow still runs, or when a question waits for the person. A prompt the person sends before the compaction starts goes first and drops it.',
+    'After the call, end your turn. The call is refused, with the reason, when the context is still small (unless you ask for another model), when nothing remains to do at once and the context is under the upper threshold, when a subagent or a workflow still runs, or when a question waits for the person. A prompt the person sends before the compaction starts goes first and drops it.',
   ].join('\n'),
   inputSchema: {
     type: 'object',
@@ -139,6 +159,9 @@ export const refusalsOf = (ask: Ask, s: Situation & { tokens: number | null; cur
     ...((asked === null || !s.canChangeModel) && (s.tokens === null || s.tokens < t.lower)
       ? [`the context holds ${s.tokens === null ? 'too little to be measured' : `${k(s.tokens)} tokens`}, under the ${k(t.lower)} from which a compaction pays: go on.${asked !== null ? ' auto-model is not installed, so the model cannot change.' : ''}`]
       : []),
+    ...(ask.next === null && s.tokens !== null && levelOf(s.tokens, t) === 1
+      ? [`next is empty: under ${k(t.upper)} tokens, a compaction pays only through the work that follows at once. Give that work in next, or end your turn without compacting.`]
+      : []),
   ]
 }
 
@@ -153,9 +176,9 @@ export const acceptedText = (ask: Ask, tasks: readonly ContextGuardTask[] = []):
     ' End your turn now, with a line to the person on where the work stands.',
   ].join('')
 
-/** What the summarizer is told: the note is the agent's, and joins the summary whole. */
+/** What the summarizer is told: the note is the agent's, joins the summary whole, and replaces the state an earlier summary gave. */
 export const instructionsText = (note: string, tasks: readonly ContextGuardTask[] = []): string =>
-  `The agent whose work this is left the note below for after the compaction. Carry all of it into the summary, its decisions and references word for word, and do not contradict it.\n\n<note>\n${note}${tasks.length ? `\n\nStill running in the background: ${named(tasks)}` : ''}\n</note>`
+  `The agent whose work this is left the note below for after the compaction. Carry all of it into the summary, its decisions and references word for word, and do not contradict it. It gives the current state of the work, in place of the one an earlier summary in this conversation gave: keep from that summary only the decisions and constraints that still hold. Leave out of every section the finished work the note does not mention: its files, its errors, its checks. The list of the person's messages follows the same rule: leave out those whose work is finished, and keep the constraints they gave.\n\n<note>\n${note}${tasks.length ? `\n\nStill running in the background: ${named(tasks)}` : ''}\n</note>`
 
 /** The prompt that resumes the work when the compaction did not run. */
 export const notRunText = (why: string, next: string | null): string => `The compaction you asked for did not run: ${why}${next === null ? '' : `\n\nWhat you had left to do: ${next}`}`
