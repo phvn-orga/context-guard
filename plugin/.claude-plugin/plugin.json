@@ -1,6 +1,6 @@
 {
   "name": "context-guard",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Lets the agent see the size of its context and compact it at the right moment, on another model when the work that follows calls for one.",
   "license": "MIT",
   "types": "./types/index.d.ts",
@@ -8,14 +8,14 @@
     "lowerThreshold": {
       "type": "number",
       "title": "Lower threshold",
-      "description": "Context size, in tokens, from which the agent delegates research and compacts between two topics. Below it, a compaction is refused unless it changes the model.",
-      "default": 150000
+      "description": "Context size, in tokens, from which the agent delegates research and compacts between two topics, when enough work remains. Below it, a compaction is refused unless it changes the model.",
+      "default": 250000
     },
     "upperThreshold": {
       "type": "number",
       "title": "Upper threshold",
       "description": "Context size, in tokens, from which the agent finishes the step under way, then compacts.",
-      "default": 300000
+      "default": 350000
     }
   }
 }

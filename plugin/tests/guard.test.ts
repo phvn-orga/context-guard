@@ -30,7 +30,7 @@ type World = {
 
 // Stands for the engine beneath the mod: what it measures, runs and keeps.
 const engine = (on: any, world: World = {}) => {
-  const w: World = { tokens: 200_000, model: OPUS, status: 'idle', ...world }
+  const w: World = { tokens: 400_000, model: OPUS, status: 'idle', ...world }
   const store: Record<string, any> = { ...world.store }
   const seen = {
     submitted: [] as { text: string; askedModel: unknown }[],
@@ -162,6 +162,14 @@ test('the agent asks for a compaction: it runs once the turn has ended, with the
   expect(seen.compactions).toHaveLength(1)
 })
 
+test('between the two thresholds, a compaction with work left to do runs', async ($, on) => {
+  const { seen, clock } = engine(on, { tokens: 300_000 })
+  await start($)
+  await compactingTurn($, clock, { next: 'write the tests' })
+  expect(seen.compactions).toHaveLength(1)
+  expect(seen.submitted.map(s => s.text)).toEqual(['write the tests'])
+})
+
 test('with nothing left to do at once, the session stays idle after the compaction', async ($, on) => {
   const { seen, clock } = engine(on)
   await start($)
@@ -174,7 +182,7 @@ test('the model asked for is published before the prompt that resumes the work, 
   const { w, seen, clock } = engine(on)
   await start($)
   await compactingTurn($, clock, { next: 'rename them', model: 'haiku', modelReason: 'thirty renames' })
-  w.tokens = 200_000
+  w.tokens = 400_000
   await compactingTurn($, clock, { next: 'go on' })
   expect(seen.submitted).toEqual([
     { text: 'rename them', askedModel: { model: 'haiku', reason: 'thirty renames' } },
@@ -185,7 +193,8 @@ test('the model asked for is published before the prompt that resumes the work, 
 // ---- The checks: each refuses, and the refusal reaches the agent ----
 
 for (const [what, world, said] of [
-  ['the context is under the lower threshold', { tokens: 90_000 }, 'the context holds 90k tokens, under the 150k'],
+  ['the context is under the lower threshold', { tokens: 90_000 }, 'the context holds 90k tokens, under the 250k'],
+  ['the context is between the two thresholds and nothing remains to do', { tokens: 300_000 }, 'next is empty: under 350k tokens'],
   ['a subagent still runs', { agents: [{ id: 'a1', status: 'running', description: 'find callers' }, { id: 'a2', status: 'completed', description: 'old' }] }, 'a subagent still runs (find callers)'],
   ['a dialog is open', { status: 'waiting' }, "a question is open on the person's screen"],
   ['a topic waits for the person', { topics: [{ label: 'cache', state: 'awaiting', model: 'opus', asks: [{ step: 'Choose', question: 'Redis?' }] }] }, 'a question waits for the person on the topic "cache" (Redis?)'],
@@ -199,6 +208,18 @@ for (const [what, world, said] of [
     expect(seen.compactions).toEqual([])
   })
 }
+
+test('a refused call takes back the one accepted earlier in the turn', async ($, on) => {
+  const { seen, clock } = engine(on, { tokens: 300_000 })
+  await start($)
+  await begin($)
+  await ask($, { next: 'write the tests' })
+  expect(((await ask($)) as any).deny).toContain('next is empty')
+  await end($)
+  await clock.settle()
+  expect(seen.compactions).toEqual([])
+  expect(seen.submitted).toEqual([])
+})
 
 test('refused to a subagent', async ($, on) => {
   engine(on)
@@ -426,7 +447,7 @@ test('a compaction heard twice at once is recorded once, and a resumed session k
   await $.command.run({ command: 'compact', args: 'keep the plan', origin: { kind: 'composer' } } as any)
   w.tokens = undefined
   await Promise.all([$.session.state({ status: 'idle' } as any), typed($, 'go on')])
-  expect(traces()).toMatchObject([{ by: 'person', tokensBefore: 200_000 }])
+  expect(traces()).toMatchObject([{ by: 'person', tokensBefore: 400_000 }])
 })
 
 // ---- The size, told ----
@@ -437,11 +458,11 @@ test('each prompt comes with the size of the context, once it is known', async (
   await typed($, 'hello')
   w.tokens = 84_000
   await typed($, 'go on', { context: ['from another mod'] })
-  w.tokens = 187_000
+  w.tokens = 287_000
   await $.prompt.submit({ text: 'CI passed', origin: { kind: 'plugin', name: 'ci-watch' }, wait: false } as any)
   expect(seen.contexts[0]).toBeUndefined()
   expect(seen.contexts[1]).toEqual(['from another mod', 'Context: 84k tokens.'])
-  expect(seen.contexts[2]?.[0]).toContain('Context: 187k tokens, over 150k.')
+  expect(seen.contexts[2]?.[0]).toContain('Context: 287k tokens, over 250k.')
 })
 
 test('a long turn is told once when it goes past each threshold, not in its last request', async ($, on) => {
@@ -449,20 +470,20 @@ test('a long turn is told once when it goes past each threshold, not in its last
   await start($)
   await typed($, 'go')
   const more = [{ id: 'u1', name: 'Read', input: {} }]
-  steps.push({ size: 140_000, toolUses: more }, { size: 160_000, toolUses: more }, { size: 170_000, toolUses: more }, { size: 310_000, toolUses: more })
+  steps.push({ size: 240_000, toolUses: more }, { size: 260_000, toolUses: more }, { size: 270_000, toolUses: more }, { size: 360_000, toolUses: more })
   // A subagent's requests are not the main thread's.
-  steps.unshift({ size: 200_000, toolUses: more })
+  steps.unshift({ size: 300_000, toolUses: more })
   await request($, 0, 'a1')
   for (let i = 0; i < 4; i += 1) await request($, i)
   expect(seen.told).toHaveLength(2)
-  expect(seen.told[0]).toContain('Context: 160k tokens, over 150k.')
-  expect(seen.told[1]).toContain('Context: 310k tokens, over 300k.')
+  expect(seen.told[0]).toContain('Context: 260k tokens, over 250k.')
+  expect(seen.told[1]).toContain('Context: 360k tokens, over 350k.')
 })
 
 test('a turn that ends past a threshold leaves it to the next prompt', async ($, on) => {
   const { seen, steps } = engine(on, { tokens: 100_000 })
   await start($)
-  steps.push({ size: 160_000 })
+  steps.push({ size: 260_000 })
   await request($)
   expect(seen.told).toEqual([])
 })
@@ -477,15 +498,15 @@ test('a compaction is recorded with who asked, the note, the files of the turn, 
   await ask($, { next: 'rename them', model: 'haiku', modelReason: 'thirty renames' })
   await end($)
   await clock.settle()
-  const kept = { at: NOW, session: 's1', cwd: '/work/repo', by: 'agent', note: 'the decisions', next: 'rename them', asked: { model: 'haiku', reason: 'thirty renames' }, files: ['/work/repo/a.ts'], tokensBefore: 200_000, modelBefore: OPUS }
+  const kept = { at: NOW, session: 's1', cwd: '/work/repo', by: 'agent', note: 'the decisions', next: 'rename them', asked: { model: 'haiku', reason: 'thirty renames' }, files: ['/work/repo/a.ts'], tokensBefore: 400_000, modelBefore: OPUS }
   expect(traces()).toEqual([{ ...kept, tokensAfter: null, modelAfter: null } as any])
-  expect(seen.logged).toEqual(['Context compacted from 200k tokens, asked by the agent, to go on with Haiku (thirty renames). /context-guard shows the note.'])
+  expect(seen.logged).toEqual(['Context compacted from 400k tokens, asked by the agent, to go on with Haiku (thirty renames). /context-guard shows the note.'])
   w.model = 'claude-haiku-5-5'
   steps.push({ size: 48_000 })
   await request($)
   expect(traces()).toEqual([{ ...kept, tokensAfter: 48_000, modelAfter: 'claude-haiku-5-5' } as any])
   const r: any = await $.command.run({ command: 'context-guard', args: '' } as any)
-  expect(r.text).toContain('Size: 200k → 48k')
+  expect(r.text).toContain('Size: 400k → 48k')
 })
 
 test("the person's /compact is recorded as theirs, with what they asked to keep", async ($, on) => {
@@ -500,7 +521,7 @@ test("the person's /compact is recorded as theirs, with what they asked to keep"
   expect(traces()).toEqual([])
   w.tokens = undefined
   await $.session.state({ status: 'idle' } as any)
-  expect(traces()).toMatchObject([{ by: 'person', note: 'keep the plan', tokensBefore: 200_000, files: [] }])
+  expect(traces()).toMatchObject([{ by: 'person', note: 'keep the plan', tokensBefore: 400_000, files: [] }])
 })
 
 test('a /compact that compacted nothing leaves no trace, nor its name to the next compaction', async ($, on) => {
@@ -527,7 +548,7 @@ for (const [by, how] of [
     await begin($)
     w.tokens = undefined
     await how($)
-    expect(traces()).toMatchObject([{ by, note: '', tokensBefore: 200_000 }])
+    expect(traces()).toMatchObject([{ by, note: '', tokensBefore: 400_000 }])
     expect(traces()[0]?.mod).toBe(by === 'mod' ? 'auto-model' : undefined)
   })
 }
@@ -579,7 +600,7 @@ test('a compaction is published as it is recorded, then with what the next respo
   await start($)
   expect(published()).toEqual([])
   await compactingTurn($, clock, { next: 'go on' })
-  expect(published()).toMatchObject([{ at: NOW, session: 's1', by: 'agent', note: 'the decisions', next: 'go on', tokensBefore: 200_000, tokensAfter: null, modelAfter: null }])
+  expect(published()).toMatchObject([{ at: NOW, session: 's1', by: 'agent', note: 'the decisions', next: 'go on', tokensBefore: 400_000, tokensAfter: null, modelAfter: null }])
   expect(published()).toEqual(traces())
   w.model = 'claude-haiku-5-5'
   steps.push({ size: 48_000 })
@@ -619,7 +640,7 @@ test('a conversation left right after its compaction has it measured once resume
   await swap($, world, 's1')
   steps.push({ size: 48_000 })
   await request($)
-  expect(published()).toMatchObject([{ at: NOW, tokensBefore: 200_000, tokensAfter: 48_000, modelAfter: OPUS }])
+  expect(published()).toMatchObject([{ at: NOW, tokensBefore: 400_000, tokensAfter: 48_000, modelAfter: OPUS }])
   expect(published()).toEqual(traces())
 })
 
@@ -633,7 +654,7 @@ test('a conversation left while its compaction is being published still has it s
   }
   await compactingTurn($, clock)
   expect(w.onPublish).toBeUndefined()
-  expect(traces()).toMatchObject([{ at: NOW, session: 's1', tokensBefore: 200_000 }])
+  expect(traces()).toMatchObject([{ at: NOW, session: 's1', tokensBefore: 400_000 }])
 })
 
 test('a compaction whose response was missed is not given the size of a later one', async ($, on) => {

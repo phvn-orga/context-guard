@@ -1,13 +1,13 @@
 import { expect, test } from 'claude-code/testing'
 
 import type { ContextGuardCompaction, ContextGuardTask } from '../types'
-import { TOOL, askFrom, endedTasks, instructionsText, isWrittenByPerson, openTopicsFrom, ranText, refusalsOf, sizeText, stillRunning, taskOf, thresholdsFrom, tracesText, withinWindow } from '../hooks/rules'
+import { TOOL, askFrom, endedTasks, instructionsText, isWrittenByPerson, openTopicsFrom, paybackOf, ranText, refusalsOf, sizeText, stillRunning, taskOf, thresholdsFrom, tracesText, withinWindow } from '../hooks/rules'
 import type { Ask, Situation, TopicView } from '../hooks/rules'
 
 const NOW = 1_800_000_000_000
-const T = { lower: 150_000, upper: 300_000 }
+const T = { lower: 250_000, upper: 350_000 }
 
-test('the thresholds come from the options, 150k and 300k without them, never the upper under the lower', () => {
+test('the thresholds come from the options, 250k and 350k without them, never the upper under the lower', () => {
   expect(thresholdsFrom({})).toEqual(T)
   expect(thresholdsFrom({ lowerThreshold: 100_000, upperThreshold: 200_000 })).toEqual({ lower: 100_000, upper: 200_000 })
   expect(thresholdsFrom({ lowerThreshold: 400_000 })).toEqual({ lower: 400_000, upper: 400_000 })
@@ -30,12 +30,29 @@ test('a remote subagent is followed, and blocks', () => {
 
 test('the size line says what the size calls for, from each threshold on', () => {
   expect(sizeText(84_400, T)).toBe('Context: 84k tokens.')
-  expect(sizeText(150_000, T)).toContain('Context: 150k tokens, over 150k. Send research to subagents')
-  expect(sizeText(300_000, T)).toContain('Context: 300k tokens, over 300k. Finish the step under way, then compact')
+  expect(sizeText(249_000, T)).toBe('Context: 249k tokens.')
+  const between = sizeText(250_000, T)
+  expect(between).toContain('Context: 250k tokens, over 250k. Send research to subagents')
+  expect(between).toContain('A compaction pays back after about 32 to 101 more requests.')
+  expect(between).toContain('not when the next step works on the files you have just read')
+  const over = sizeText(350_000, T)
+  expect(over).toContain('Context: 350k tokens, over 350k. A compaction pays back after about 19 to 59 more requests. Finish the step under way, then compact')
+  expect(over).not.toContain('files you have just read')
 })
 
-test("the tool's description reaches the model whole", () => {
+test('a compaction pays back sooner the larger the context, and never when it frees less than what is read again', () => {
+  expect([150_000, 200_000, 250_000, 300_000, 400_000].map(paybackOf)).toEqual([[117, 379], [49, 159], [32, 101], [23, 74], [16, 49]])
+  expect(paybackOf(114_000)).toBeNull()
+  const small = sizeText(100_000, withinWindow(T, 200_000))
+  expect(small).toContain('over 100k. Send research to subagents')
+  expect(small).toContain('At this size, a compaction costs more than it saves.')
+})
+
+test("the tool's description reaches the model whole, with when a compaction is worth it and what the note leaves out", () => {
   expect(TOOL.description.length).toBeLessThan(4096)
+  expect(TOOL.description).toContain('compact only when enough work remains')
+  expect(TOOL.description).toContain('leave out what is finished')
+  expect(TOOL.description).toContain('refused under the upper threshold')
 })
 
 test('a call is read, and refused when its note is empty or its model comes without work or reason', () => {
@@ -49,15 +66,30 @@ test('a call is read, and refused when its note is empty or its model comes with
 })
 
 const topic = (label: string, model: TopicView['model'], questions: string[] = []): TopicView => ({ label, model, questions })
-const at = (over: Partial<Situation & { tokens: number | null; current: 'haiku' | 'sonnet' | 'opus' | null; canChangeModel: boolean }> = {}) => ({ agents: [], tasks: [], isAsking: false, topics: [], tokens: 200_000, current: 'opus' as const, canChangeModel: true, ...over })
+const at = (over: Partial<Situation & { tokens: number | null; current: 'haiku' | 'sonnet' | 'opus' | null; canChangeModel: boolean }> = {}) => ({ agents: [], tasks: [], isAsking: false, topics: [], tokens: 400_000, current: 'opus' as const, canChangeModel: true, ...over })
 const plain: Ask = { note: 'n', next: null, asked: null }
 const on = (model: 'haiku' | 'sonnet' | 'opus' | 'fable'): Ask => ({ note: 'n', next: 'x', asked: { model, reason: 'r' } })
 const task = (over: Partial<ContextGuardTask> = {}): ContextGuardTask => ({ id: 'b1', tool: 'Bash', description: 'the build', endsAt: null, ...over })
 
 test('a compaction is accepted over the lower threshold, refused under it or when the size is unknown', () => {
   expect(refusalsOf(plain, at(), T)).toEqual([])
-  expect(refusalsOf(plain, at({ tokens: 90_000 }), T)).toEqual(['the context holds 90k tokens, under the 150k from which a compaction pays: go on.'])
+  expect(refusalsOf(plain, at({ tokens: 90_000 }), T)).toEqual(['the context holds 90k tokens, under the 250k from which a compaction pays: go on.'])
   expect(refusalsOf(plain, at({ tokens: null }), T)).toHaveLength(1)
+})
+
+test('between the two thresholds, a compaction is refused when nothing remains to do at once; from the upper one it is accepted', () => {
+  const going: Ask = { ...plain, next: 'write the tests' }
+  for (const tokens of [250_000, 349_999]) {
+    expect(refusalsOf(plain, at({ tokens }), T)).toEqual(['next is empty: under 350k tokens, a compaction pays only through the work that follows at once. Give that work in next, or end your turn without compacting.'])
+    expect(refusalsOf(going, at({ tokens }), T)).toEqual([])
+  }
+  expect(refusalsOf(plain, at({ tokens: 350_000 }), T)).toEqual([])
+  // Under the lower one, its own reason alone.
+  expect(refusalsOf(plain, at({ tokens: 249_999 }), T)).toHaveLength(1)
+  const small = withinWindow(T, 200_000)
+  expect(refusalsOf(plain, at({ tokens: 120_000 }), small)[0]).toContain('next is empty: under 150k tokens')
+  expect(refusalsOf(going, at({ tokens: 120_000 }), small)).toEqual([])
+  expect(refusalsOf(plain, at({ tokens: 150_000 }), small)).toEqual([])
 })
 
 test('another model is worth a compaction whatever the size; the one that runs is not', () => {
@@ -117,8 +149,13 @@ test("the person's prompts are those they typed, sent from a phone, or gave a mo
   expect(isWrittenByPerson({ isMeta: true, origin: { kind: 'composer' } })).toBe(false)
 })
 
-test('the summarizer is given the note whole', () => {
-  expect(instructionsText('branch x, PR 9')).toContain('<note>\nbranch x, PR 9\n</note>')
+test('the summarizer is given the note whole, in place of the state of an earlier summary', () => {
+  const text = instructionsText('branch x, PR 9')
+  expect(text).toContain('<note>\nbranch x, PR 9\n</note>')
+  expect(text).toContain('in place of the one an earlier summary in this conversation gave')
+  expect(text).toContain('keep from that summary only the decisions and constraints that still hold')
+  expect(text).toContain('Leave out of every section the finished work the note does not mention')
+  expect(text).toContain('leave out those whose work is finished, and keep the constraints they gave')
 })
 
 const compaction = (over: Partial<ContextGuardCompaction> = {}): ContextGuardCompaction => ({

@@ -188,7 +188,11 @@ export async function onTool($: $, input: unknown, agentId: string | undefined) 
   if ('error' in ask) return { deny: ask.error }
   const now = { ...(await situation($)), tokens: await sizeNow($), ...(await modelNow($)) }
   const refusals = refusalsOf(ask, now, await thresholdsNow($))
-  if (refusals.length > 0) return { deny: refusalText(refusals) }
+  if (refusals.length > 0) {
+    // The last call counts: one accepted earlier in the turn does not run after this answer.
+    await patch($, { pending: null })
+    return { deny: refusalText(refusals) }
+  }
   await patch($, { pending: { ...ask, files: null } })
   return { result: acceptedText(ask, lastingTasks(now.tasks)) }
 }
