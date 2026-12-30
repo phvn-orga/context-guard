@@ -16,22 +16,19 @@ const tierOf = (model: ContextGuardFamily) => MODELS.indexOf(model)
 
 // ---- The size of the context ----
 
-export type Thresholds = { lower: number; upper: number }
+/** `lower`: the size from which a compaction may pay. `full`: the size from which the model's window is nearly full. */
+export type Thresholds = { lower: number; full: number }
 
-const DEFAULTS: Thresholds = { lower: 250_000, upper: 350_000 }
+const LOWER = 250_000
 
-/** The two thresholds from the options; an upper one under the lower one counts as equal to it. */
-export const thresholdsFrom = (options: Readonly<Record<string, unknown>>): Thresholds => {
-  const read = (v: unknown, otherwise: number) => (typeof v === 'number' && v > 0 ? v : otherwise)
-  const lower = read(options.lowerThreshold, DEFAULTS.lower)
-  return { lower, upper: Math.max(lower, read(options.upperThreshold, DEFAULTS.upper)) }
+/** The thresholds for the model's window, from the options: the lower one is held to half of it. */
+export const thresholdsFrom = (options: Readonly<Record<string, unknown>>, window: number): Thresholds => {
+  const v = options.lowerThreshold
+  return { lower: Math.min(typeof v === 'number' && v > 0 ? v : LOWER, window * 0.5), full: window * 0.75 }
 }
 
-/** The thresholds held to the model's window, so that both are met before it is full. */
-export const withinWindow = (t: Thresholds, window: number): Thresholds => ({ lower: Math.min(t.lower, window * 0.5), upper: Math.min(t.upper, window * 0.75) })
-
 /** How many thresholds this size is over: 0, 1 or 2. */
-export const levelOf = (tokens: number, t: Thresholds): 0 | 1 | 2 => (tokens >= t.upper ? 2 : tokens >= t.lower ? 1 : 0)
+export const levelOf = (tokens: number, t: Thresholds): 0 | 1 | 2 => (tokens >= t.full ? 2 : tokens >= t.lower ? 1 : 0)
 
 const k = (tokens: number) => `${Math.round(tokens / 1000)}k`
 
@@ -55,15 +52,30 @@ export const paybackOf = (tokens: number): [number, number] | null => {
   return [low!, high!]
 }
 
-/** The line that tells the agent the size of its context, and what that size calls for. */
-export const sizeText = (tokens: number, t: Thresholds): string => {
+// The one reason to compact a small context; auto-model is what changes the model.
+const unlessModel = (canChangeModel: boolean) => (canChangeModel ? ', unless the work that follows calls for another model' : '')
+
+/** What the agent is told once per conversation, and again after a compaction: what a compaction is for, so that it judges when. */
+export const standingText = (t: Thresholds, canChangeModel: boolean): string =>
+  [
+    "The size of this conversation's context comes with each prompt.",
+    'A compaction makes the requests that follow it cheaper, so it pays only when enough work is still to come here.',
+    `Under ${k(t.lower)} tokens, go on without compacting${unlessModel(canChangeModel)}.`,
+    'Above, compact between two pieces of work when a long one follows, such as a new request that just came in.',
+    'When the work is finished or nearly so, do not compact: this conversation may not be used again.',
+    'Send research to subagents when only its conclusion will be used.',
+  ].join(' ')
+
+/** The line that tells the agent the size of its context, with the figures to judge by. */
+export const sizeText = (tokens: number, t: Thresholds, canChangeModel: boolean): string => {
+  const size = `Context: ${k(tokens)} tokens`
+  const level = levelOf(tokens, t)
+  if (level === 0) return `${size}, under ${k(t.lower)}: do not compact${unlessModel(canChangeModel)}.`
+  if (level === 2) return `${size}: it is nearly full. If work remains, compact before going on.`
   const payback = paybackOf(tokens)
-  const paid = payback ? ` A compaction pays back after about ${payback[0]} to ${payback[1]} more requests.` : ' At this size, a compaction costs more than it saves.'
-  return [
-    `Context: ${k(tokens)} tokens.`,
-    `Context: ${k(tokens)} tokens, over ${k(t.lower)}. Send research to subagents when only its conclusion will be used.${paid} Compact (${TOOL_FULL_NAME}) between two topics, only when enough work remains, and not when the next step works on the files you have just read.`,
-    `Context: ${k(tokens)} tokens, over ${k(t.upper)}.${paid} Finish the step under way, then compact (${TOOL_FULL_NAME}).`,
-  ][levelOf(tokens, t)]!
+  return payback
+    ? `${size}. A compaction pays back after about ${payback[0]} to ${payback[1]} more requests: compare with the work that remains.`
+    : `${size}. At this size, a compaction costs more than it saves.`
 }
 
 // ---- The tool ----
@@ -71,28 +83,26 @@ export const sizeText = (tokens: number, t: Thresholds): string => {
 export const TOOL = {
   name: 'compact',
   description: [
-    'Compacts this conversation: a summary takes the place of what was said so far, so that each request costs less. You decide when, without asking the person. It runs once your turn has ended; if something remains to do at once, the work then resumes by itself.',
-    'When: between two topics or two finished steps, never in the middle of one. The size of your context comes with each prompt, and says when it calls for a compaction and about how many requests one takes to pay back. Between the two thresholds, compact only when enough work remains for that, and not when the next step works on the files you have just read: you would read them again.',
+    'Compacts this conversation: a summary takes the place of what was said so far, so that each request costs less. You decide when, without asking the person. It runs once your turn has ended, then the work resumes by itself with next.',
     'note: all that has to survive, since it joins the summary and nothing else does: the decisions and constraints that still hold and why, the state of the work, what the person asked that still holds, and the references needed to go on (paths, branches, URLs, ids, commands). It replaces the state an earlier summary gave: write it anew rather than adding to it, and leave out what is finished, unless what remains depends on it. Write nothing elsewhere to prepare a compaction: no file, no CLAUDE.md, no memory, no issue, created or edited for the occasion. Work in progress stays where it already lives: the branch, the tracking item, the register of topics.',
-    'next: what you do right after, as an instruction to yourself. Leave it out when nothing remains to do at once: the session then waits for the person. Such a call is refused under the upper threshold.',
+    'next: what you do right after, as an instruction to yourself: the step to go on with, or the request that just came in.',
     'model, with modelReason: only for a long run of work clearly above or below the model you run on, which you already know and start at once with next. The person is not asked, and a weaker model holds for that work only. Leave it out otherwise: the model stays. A short heavy task goes to a subagent on a stronger model instead.',
-    'Rather than letting the context grow, send research to a subagent when only its conclusion will be used afterwards. Material you will work on stays in the session.',
-    'After the call, end your turn. The call is refused, with the reason, when the context is still small (unless you ask for another model), when nothing remains to do at once and the context is under the upper threshold, when a subagent or a workflow still runs, or when a question waits for the person. A prompt the person sends before the compaction starts goes first and drops it.',
+    'After the call, end your turn. A prompt the person sends before the compaction starts goes first and drops it.',
   ].join('\n'),
   inputSchema: {
     type: 'object',
     properties: {
       note: { type: 'string', description: 'What has to survive: decisions, state of the work, references.' },
-      next: { type: 'string', description: 'What remains to do at once, as an instruction; left out when nothing does.' },
+      next: { type: 'string', description: 'The work to go on with, as an instruction.' },
       model: { type: 'string', enum: [...MODELS], description: 'The model that work calls for, when it is not the one you run on.' },
       modelReason: { type: 'string', description: 'Why that work calls for it.' },
     },
-    required: ['note'],
+    required: ['note', 'next'],
   },
 }
 
 /** A call of the tool, read. */
-export type Ask = { note: string; next: string | null; asked: ContextGuardAskedModel | null }
+export type Ask = { note: string; next: string; asked: ContextGuardAskedModel | null }
 
 /** A call's input as an ask, or what is wrong with it. */
 export const askFrom = (input: unknown): Ask | { error: string } => {
@@ -100,9 +110,9 @@ export const askFrom = (input: unknown): Ask | { error: string } => {
   const text = (x: unknown) => (typeof x === 'string' ? x.trim() : '')
   const [note, next, reason] = [text(v.note), text(v.next), text(v.modelReason)]
   if (!note) return { error: 'note is empty: it is all that joins the summary. Give the decisions, the state of the work and the references needed to go on.' }
-  if (v.model === undefined || v.model === null || v.model === '') return { note, next: next || null, asked: null }
+  if (!next) return { error: 'next is empty: a compaction pays only through the work that follows it. Give that work, or go on without compacting.' }
+  if (v.model === undefined || v.model === null || v.model === '') return { note, next, asked: null }
   if (!isModel(v.model)) return { error: `model is one of ${MODELS.join(', ')}.` }
-  if (!next) return { error: 'a model is asked for the work that follows at once, and next names none: say what it is, or leave model out.' }
   if (!reason) return { error: `modelReason is empty: say why that work calls for ${v.model}.` }
   return { note, next, asked: { model: v.model, reason } }
 }
@@ -142,10 +152,16 @@ export const blockersOf = (s: Situation): string[] => {
   return [
     ...(s.agents.length ? [`${s.agents.length === 1 ? 'a subagent still runs' : `${s.agents.length} subagents still run`} (${s.agents.join('; ')}): wait for the report.`] : []),
     ...(workflows.length ? [`a workflow or a remote subagent still runs (${named(workflows)}): wait for its end.`] : []),
-    ...(s.isAsking ? ['a question is open on the person\'s screen: wait for the answer.'] : []),
-    ...questions.map(t => `a question waits for the person on the topic "${t.label}" (${t.questions.join('; ')}): the answer needs what was said before it.`),
+    ...(s.isAsking ? ['a question is open on the person\'s screen: leave it as it is, and wait for the answer.'] : []),
+    ...questions.map(t => `a question waits for the person on the topic "${t.label}" (${t.questions.join('; ')}): the answer needs what was said before it. Leave the question as it is, and wait for the answer.`),
   ]
 }
+
+/** Why this size alone refuses a compaction; none from the lower threshold on. */
+const tooSmall = (tokens: number | null, t: Thresholds): string[] =>
+  tokens === null || tokens < t.lower
+    ? [`the context holds ${tokens === null ? 'too little to be measured' : `${k(tokens)} tokens`}, under the ${k(t.lower)} from which a compaction pays: go on.`]
+    : []
 
 /** Why a compaction is refused, each reason apart; empty when it is accepted. `current`: the model that runs. */
 export const refusalsOf = (ask: Ask, s: Situation & { tokens: number | null; current: ContextGuardFamily | null; canChangeModel: boolean }, t: Thresholds): string[] => {
@@ -156,22 +172,29 @@ export const refusalsOf = (ask: Ask, s: Situation & { tokens: number | null; cur
   return [
     ...blockersOf(s),
     ...above.map(x => `the open topic "${x.label}" calls for ${x.model}, above ${asked}: leave model out, or update the topic if its remaining work calls for less.`),
-    ...((asked === null || !s.canChangeModel) && (s.tokens === null || s.tokens < t.lower)
-      ? [`the context holds ${s.tokens === null ? 'too little to be measured' : `${k(s.tokens)} tokens`}, under the ${k(t.lower)} from which a compaction pays: go on.${asked !== null ? ' auto-model is not installed, so the model cannot change.' : ''}`]
-      : []),
-    ...(ask.next === null && s.tokens !== null && levelOf(s.tokens, t) === 1
-      ? [`next is empty: under ${k(t.upper)} tokens, a compaction pays only through the work that follows at once. Give that work in next, or end your turn without compacting.`]
-      : []),
+    ...(asked === null || !s.canChangeModel ? tooSmall(s.tokens, t).map(why => `${why}${asked !== null ? ' auto-model is not installed, so the model cannot change.' : ''}`) : []),
   ]
 }
 
 export const refusalText = (reasons: readonly string[]): string => `No compaction: ${reasons.join(' Also, ')}`
 
+// ---- A call stopped as it begins ----
+
+/** Why a call is refused whatever its arguments, known as it begins. `skipsSize`: the size is left to the check of the whole call. */
+export const earlyRefusalsOf = (s: Situation & { tokens: number | null }, t: Thresholds, skipsSize: boolean): string[] => [...blockersOf(s), ...(skipsSize ? [] : tooSmall(s.tokens, t))]
+
+/** What the agent reads of a call stopped as it began. `mayAskModel`: calling again for another model gets past the size. */
+export const stoppedText = (reasons: readonly string[], mayAskModel: boolean): string =>
+  `${refusalText(reasons)} The call was stopped before its note was written, and a placeholder stands for it. The compaction can wait.${mayAskModel ? ' Only if the work that follows calls for another model, call again with model.' : ''}`
+
+/** The arguments of a stopped call, in place of those the agent did not write. The tool's schema takes them, and the whole call's check refuses them. */
+export const STOPPED_INPUT = { note: '(stopped before it was written)', next: '' }
+
 /** What the agent reads when its compaction is accepted. */
 export const acceptedText = (ask: Ask, tasks: readonly ContextGuardTask[] = []): string =>
   [
     'The compaction runs once this turn has ended',
-    ask.next === null ? ', then the session waits for the person.' : `, then the work resumes with your next${ask.asked ? `, on ${ask.asked.model} when auto-model is installed` : ''}.`,
+    `, then the work resumes with your next${ask.asked ? `, on ${ask.asked.model} when auto-model is installed` : ''}.`,
     tasks.length ? ` Still running in the background (${named(tasks)}): the summary will say so. Stop with TaskStop what is no longer needed.` : '',
     ' End your turn now, with a line to the person on where the work stands.',
   ].join('')

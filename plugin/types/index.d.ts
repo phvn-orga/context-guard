@@ -39,7 +39,7 @@ export type ContextGuardCompaction = {
 /** A compaction the agent asked for, until the turn ends. */
 export type ContextGuardPending = {
   note: string
-  next: string | null
+  next: string
   asked: ContextGuardAskedModel | null
   /** The files the turn that asked for it wrote; null until that turn has ended. */
   files: string[] | null

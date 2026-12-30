@@ -5,6 +5,7 @@ import type { ContextGuardCompaction } from '../types'
 const NOW = 1_800_000_000_000
 const TOOL = 'mcp__context-guard__compact'
 const OPUS = 'claude-opus-5-6'
+const TAUGHT = "The size of this conversation's context comes with each prompt."
 
 type World = {
   /** The size the engine gives; undefined before a first response and after a compaction. */
@@ -16,6 +17,10 @@ type World = {
   topics?: unknown
   /** What auto-model publishes as the model that runs; absent: the mod is not there. */
   autoModel?: string
+  /** The window of the model that runs. */
+  window?: number
+  /** The subagents cannot be listed. */
+  isAgentListBroken?: boolean
   store?: Record<string, unknown>
   /** Why the engine skips the compaction, or what runs as it is asked. */
   skip?: string
@@ -36,6 +41,10 @@ const engine = (on: any, world: World = {}) => {
     submitted: [] as { text: string; askedModel: unknown }[],
     compactions: [] as string[],
     told: [] as string[],
+    /** What a compaction is for, each time the agent was told. */
+    taught: [] as string[],
+    /** The tool calls the engine was still receiving when their request was closed. */
+    closed: [] as string[],
     logged: [] as string[],
     /** The context each prompt entered with. */
     contexts: [] as (readonly string[] | undefined)[],
@@ -50,8 +59,11 @@ const engine = (on: any, world: World = {}) => {
   on('session.id', () => ({ value: session }))
   on('session.cwd', () => ({ value: '/work/repo' }))
   on('session.info', () => ({ value: { state: { status: w.status } } }))
-  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 1_000_000, ...(w.tokens === undefined ? {} : { tokens: w.tokens }) }, rateLimits: [] } }))
-  on('agent.list', () => ({ value: w.agents ?? [] }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { window: w.window ?? 1_000_000, ...(w.tokens === undefined ? {} : { tokens: w.tokens }) }, rateLimits: [] } }))
+  on('agent.list', () => {
+    if (w.isAgentListBroken) throw new Error('unreadable')
+    return { value: w.agents ?? [] }
+  })
   on('state.get', (_: any, e: any, next: any) => {
     if (e.plugin === 'topics') return { value: { value: w.topics, version: 1 } }
     if (e.plugin === 'auto-model') return { value: { value: w.autoModel && { shape: 'x', value: { applied: { model: w.autoModel } } }, version: 1 } }
@@ -76,7 +88,11 @@ const engine = (on: any, world: World = {}) => {
     if (w.isStoreBroken) throw new Error('unreadable')
     return { value: Object.keys(store) }
   })
-  on('session.append', (_: any, e: any, next: any) => (seen.told.push(e.message.content[0].text), next(e)))
+  on('session.append', (_: any, e: any, next: any) => {
+    const { text } = e.message.content[0]
+    ;(text.startsWith(TAUGHT) ? seen.taught : seen.told).push(text)
+    return next(e)
+  })
   on('ui.log', (_: any, e: any) => (seen.logged.push(e.text), { value: undefined }))
   on('session.compact', async (_: any, e: any) => {
     seen.compactions.push(e.instructions)
@@ -98,15 +114,27 @@ const engine = (on: any, world: World = {}) => {
   on('turn.start', (_: any, e: any) => ({ turnId: e.turnId }))
   on('turn.complete', (_: any, e: any) => ({ text: e.answer }))
   on('turn.step', async function* (_: any, e: any) {
-    const { size, toolUses = [] } = steps.shift() ?? {}
+    const { size, toolUses = [], calls = [] } = steps.shift() ?? {}
     if (size !== undefined) w.tokens = size
-    return { turnId: e.turnId, index: e.index, answer: '', toolUses, stopReason: 'end_turn', usage: { model: w.model } }
+    if (calls.length > 0) yield { kind: 'text', index: 0, text: 'Compacting.', ref: 1 }
+    for (const [i, call] of calls.entries()) {
+      let isWhole = false
+      try {
+        yield { kind: 'tool', index: i + 1, id: call.id, name: call.name, ref: 10 + i }
+        yield { kind: 'input', index: i + 1, json: JSON.stringify(call.input), ref: 20 + i }
+        isWhole = true
+      } finally {
+        if (!isWhole) seen.closed.push(call.id)
+      }
+    }
+    if (calls.length > 0) yield { kind: 'stop', stopReason: 'tool_use', usage: null, ref: 30 }
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [...toolUses, ...calls.map(c => ({ name: c.name, input: c.input }))], stopReason: 'end_turn', usage: { model: w.model } }
   })
   on('tool.call', { tool: 'Bash' }, () => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'b1' } }))
   on('tool.call', { tool: 'TaskStop' }, () => ({ result: { message: 'stopped', task_id: 'b1', task_type: 'local_bash' } }))
   on('tool.call', { tool: 'Write' }, (_: any, e: any) => ({ result: { type: 'create', filePath: e.file_path, content: '', structuredPatch: [], originalFile: null } }))
   // What the next requests answer: the size they bring the context to, the tools they call.
-  const steps: { size?: number; toolUses?: object[] }[] = []
+  const steps: { size?: number; toolUses?: object[]; calls?: { id: string; name: string; input: object }[] }[] = []
   return {
     w,
     seen,
@@ -123,7 +151,11 @@ const engine = (on: any, world: World = {}) => {
 const start = ($: any, isInteractive = true) => $.session.start({ cwd: '/work/repo', surface: 'terminal', isInteractive } as any)
 const request = async ($: any, index = 0, agentId?: string) => {
   const stream = $.turn.step({ turnId: 't1', index, model: OPUS, effort: 'high', messageCount: 3, ...(agentId ? { agentId } : {}) })
-  for await (const _ of stream) {
+  const chunks: any[] = []
+  for (;;) {
+    const { done, value } = await stream.next()
+    if (done) return { chunks, result: value }
+    chunks.push(value)
   }
 }
 const typed = ($: any, text: string, over: object = {}) => $.prompt.submit({ text, origin: { kind: 'composer' }, wait: false, ...over } as any)
@@ -132,7 +164,7 @@ const begin = async ($: any) => {
   await request($)
 }
 const end = ($: any, reason = 'answer') => $.turn.complete({ turnId: 't1', answer: 'done', durationMs: 1, isAborted: reason === 'aborted', reason } as any)
-const ask = ($: any, over: object = {}, agentId?: string) => $.tool.call({ tool: TOOL, note: 'the decisions', ...over, ...(agentId ? { agentId } : {}) } as any)
+const ask = ($: any, over: object = {}, agentId?: string) => $.tool.call({ tool: TOOL, note: 'the decisions', next: 'go on', ...over, ...(agentId ? { agentId } : {}) } as any)
 
 // A main turn in which the agent asks for a compaction, up to its end.
 const compactingTurn = async ($: any, clock: any, over: object = {}) => {
@@ -162,22 +194,6 @@ test('the agent asks for a compaction: it runs once the turn has ended, with the
   expect(seen.compactions).toHaveLength(1)
 })
 
-test('between the two thresholds, a compaction with work left to do runs', async ($, on) => {
-  const { seen, clock } = engine(on, { tokens: 300_000 })
-  await start($)
-  await compactingTurn($, clock, { next: 'write the tests' })
-  expect(seen.compactions).toHaveLength(1)
-  expect(seen.submitted.map(s => s.text)).toEqual(['write the tests'])
-})
-
-test('with nothing left to do at once, the session stays idle after the compaction', async ($, on) => {
-  const { seen, clock } = engine(on)
-  await start($)
-  await compactingTurn($, clock)
-  expect(seen.compactions).toHaveLength(1)
-  expect(seen.submitted).toEqual([])
-})
-
 test('the model asked for is published before the prompt that resumes the work, and taken back by the next compaction', async ($, on) => {
   const { w, seen, clock } = engine(on)
   await start($)
@@ -194,7 +210,6 @@ test('the model asked for is published before the prompt that resumes the work, 
 
 for (const [what, world, said] of [
   ['the context is under the lower threshold', { tokens: 90_000 }, 'the context holds 90k tokens, under the 250k'],
-  ['the context is between the two thresholds and nothing remains to do', { tokens: 300_000 }, 'next is empty: under 350k tokens'],
   ['a subagent still runs', { agents: [{ id: 'a1', status: 'running', description: 'find callers' }, { id: 'a2', status: 'completed', description: 'old' }] }, 'a subagent still runs (find callers)'],
   ['a dialog is open', { status: 'waiting' }, "a question is open on the person's screen"],
   ['a topic waits for the person', { topics: [{ label: 'cache', state: 'awaiting', model: 'opus', asks: [{ step: 'Choose', question: 'Redis?' }] }] }, 'a question waits for the person on the topic "cache" (Redis?)'],
@@ -209,12 +224,22 @@ for (const [what, world, said] of [
   })
 }
 
+for (const tokens of [90_000, 300_000, 800_000]) {
+  test(`refused at ${tokens / 1000}k tokens when no work follows`, async ($, on) => {
+    const { seen, clock } = engine(on, { tokens })
+    await start($)
+    const r: any = await compactingTurn($, clock, { next: '' })
+    expect(r.deny).toContain('next is empty')
+    expect(seen.compactions).toEqual([])
+  })
+}
+
 test('a refused call takes back the one accepted earlier in the turn', async ($, on) => {
   const { seen, clock } = engine(on, { tokens: 300_000 })
   await start($)
   await begin($)
   await ask($, { next: 'write the tests' })
-  expect(((await ask($)) as any).deny).toContain('next is empty')
+  expect(((await ask($, { next: '' })) as any).deny).toContain('next is empty')
   await end($)
   await clock.settle()
   expect(seen.compactions).toEqual([])
@@ -270,6 +295,112 @@ test('a weaker model is refused while an open topic calls for more, read against
   // Up from haiku, sonnet is a stronger model.
   w.autoModel = 'claude-haiku-5-5'
   expect(await call('sonnet')).toBeUndefined()
+})
+
+// ---- A call refused as it begins, before its note is written ----
+
+const call = (over: object = {}, id = 'c1') => ({ id, name: TOOL, input: { note: 'the decisions', next: 'write the tests', ...over } })
+const READ = { id: 'r1', name: 'Read', input: { file_path: '/a' } }
+const kinds = (chunks: any[]) => chunks.map(c => (c.kind === 'tool' ? c.name : c.kind))
+// The engine runs a call with the arguments its chunks give.
+const run = ($: any, chunks: any[], agentId?: string) => {
+  const { id, index } = chunks.findLast(c => c.kind === 'tool')
+  const input = JSON.parse(chunks.filter(c => c.kind === 'input' && c.index === index).map(c => c.json).join(''))
+  return $.tool.call({ tool: TOOL, tool_use_id: id, ...input, ...(agentId ? { agentId } : {}) } as any) as Promise<{ deny?: string; result?: string }>
+}
+
+const QUESTION = [{ label: 'cache', state: 'awaiting', model: 'opus', asks: [{ step: 'Choose', question: 'Redis?' }] }]
+
+for (const [what, world, said, agentId] of [
+  ['the context is under the lower threshold', { tokens: 90_000 }, 'the context holds 90k tokens, under the 250k'],
+  ['a subagent still runs', { agents: [{ id: 'a1', status: 'running', description: 'find callers' }] }, 'a subagent still runs (find callers)'],
+  ['a dialog is open', { status: 'waiting' }, "a question is open on the person's screen: leave it as it is"],
+  ['a topic waits for the person', { topics: QUESTION }, 'a question waits for the person on the topic "cache" (Redis?)'],
+  ['a subagent makes it', {}, "the main thread's", 'a1'],
+] as [string, World, string, string?][]) {
+  test(`a call is stopped before its note when ${what}`, async ($, on) => {
+    const { seen, steps, clock } = engine(on, world)
+    await start($)
+    steps.push({ calls: [READ, call()] })
+    const { chunks, result } = await request($, 0, agentId)
+    expect(kinds(chunks)).toEqual(['text', 'Read', 'input', TOOL, 'input', 'stop'])
+    expect(JSON.stringify(chunks)).not.toContain('the decisions')
+    // The engine's handle would stand for the call it was still receiving.
+    expect(chunks.slice(3).every(c => c.ref === undefined)).toBe(true)
+    expect(seen.closed).toEqual(['c1'])
+    expect(result).toMatchObject({ answer: 'Compacting.', stopReason: 'tool_use', toolUses: [{ name: 'Read', input: { file_path: '/a' } }, { name: TOOL }] })
+    expect((await run($, chunks, agentId)).deny).toContain(said)
+    await end($)
+    await clock.settle()
+    expect(seen.compactions).toEqual([])
+  })
+}
+
+test('a call that nothing refuses as it begins passes unchanged, and compacts', async ($, on) => {
+  const { seen, steps, clock } = engine(on, { topics: [{ label: 'cache', state: 'active', model: 'opus', asks: [] }] })
+  await start($)
+  await begin($)
+  steps.push({ calls: [call()] })
+  const { chunks } = await request($, 1)
+  expect(chunks.map(c => c.ref)).toEqual([1, 10, 20, 30])
+  expect((await run($, chunks)).result).toContain('runs once this turn has ended')
+  await end($)
+  await clock.settle()
+  expect(seen.closed).toEqual([])
+  expect(seen.compactions[0]).toContain('the decisions')
+})
+
+test('under the lower threshold, a second call of the turn may ask for another model, and is stopped again in the next turn', async ($, on) => {
+  const { steps } = engine(on, { tokens: 90_000, autoModel: OPUS })
+  await start($)
+  await begin($)
+  const again = async (over: object = {}) => {
+    steps.push({ calls: [call(over)] })
+    return run($, (await request($, 1)).chunks)
+  }
+  expect((await again()).deny).toContain('Only if the work that follows calls for another model, call again with model.')
+  expect((await again({ model: 'haiku', modelReason: 'thirty renames' })).result).toContain('on haiku')
+  // Without a model, the whole call is refused for its size.
+  expect((await again()).deny).toBe('No compaction: the context holds 90k tokens, under the 250k from which a compaction pays: go on.')
+  await end($)
+  await begin($)
+  expect((await again()).deny).toContain('stopped before its note was written')
+})
+
+test('without auto-model, every call under the lower threshold is stopped, and none is told to ask for a model', async ($, on) => {
+  const { seen, steps } = engine(on, { tokens: 90_000 })
+  await start($)
+  await begin($)
+  for (const id of ['c1', 'c2']) {
+    steps.push({ calls: [call({}, id)] })
+    expect((await run($, (await request($, 1)).chunks)).deny).not.toContain('call again')
+  }
+  expect(seen.closed).toEqual(['c1', 'c2'])
+})
+
+test('a check that fails as the call begins lets it through to the one on the whole call', async ($, on) => {
+  const { w, seen, steps } = engine(on, { tokens: 90_000, isAgentListBroken: true })
+  await start($)
+  steps.push({ calls: [call()] })
+  const { chunks } = await request($)
+  expect(seen.closed).toEqual([])
+  expect(JSON.stringify(chunks)).toContain('the decisions')
+  w.isAgentListBroken = false
+  expect((await run($, chunks)).deny).toContain('the context holds 90k tokens')
+})
+
+test('a stopped call takes back the compaction accepted earlier in the turn', async ($, on) => {
+  const { w, seen, steps, clock } = engine(on)
+  await start($)
+  await begin($)
+  await ask($)
+  w.agents = [{ id: 'a1', status: 'running', description: 'find callers' }]
+  steps.push({ calls: [call()] })
+  await run($, (await request($, 1)).chunks)
+  w.agents = []
+  await end($)
+  await clock.settle()
+  expect(seen.compactions).toEqual([])
 })
 
 // ---- What comes between the request and the compaction ----
@@ -450,6 +581,55 @@ test('a compaction heard twice at once is recorded once, and a resumed session k
   expect(traces()).toMatchObject([{ by: 'person', tokensBefore: 400_000 }])
 })
 
+// ---- What a compaction is for, told ----
+
+test('the agent is told with its first prompt, not with the second, nor by a subagent\'s request', async ($, on) => {
+  const { seen } = engine(on, { tokens: 90_000 })
+  await start($)
+  await request($, 0, 'a1')
+  expect(seen.taught).toEqual([])
+  // Before the turn's first request: a row told during a request goes with the next one.
+  await $.turn.start({ text: 'go', turnId: 't1' } as any)
+  expect(seen.taught).toHaveLength(1)
+  expect(seen.taught[0]).toContain('Under 250k tokens, go on without compacting. Above')
+  await request($, 1)
+  await end($)
+  await begin($)
+  expect(seen.taught).toHaveLength(1)
+})
+
+test('it is told the threshold of the model that runs, and of the exception when auto-model is there', async ($, on) => {
+  const { seen } = engine(on, { tokens: 90_000, window: 200_000, autoModel: OPUS })
+  await start($)
+  await begin($)
+  expect(seen.taught[0]).toContain('Under 100k tokens, go on without compacting, unless the work that follows calls for another model.')
+})
+
+test('it is told again after a compaction: its own, or one of the engine during a turn', async ($, on) => {
+  const { w, seen, clock } = engine(on)
+  await start($)
+  await compactingTurn($, clock)
+  expect(seen.taught).toHaveLength(1)
+  await begin($)
+  expect(seen.taught).toHaveLength(2)
+  w.tokens = 400_000
+  await request($, 1)
+  w.tokens = undefined
+  await request($, 2)
+  expect(seen.taught).toHaveLength(3)
+})
+
+test('it is told again in another conversation, and in one resumed', async ($, on) => {
+  const world = engine(on)
+  await start($)
+  await begin($)
+  await swap($, world, 's2')
+  await begin($)
+  await swap($, world, 's1')
+  await begin($)
+  expect(world.seen.taught).toHaveLength(3)
+})
+
 // ---- The size, told ----
 
 test('each prompt comes with the size of the context, once it is known', async ($, on) => {
@@ -461,8 +641,8 @@ test('each prompt comes with the size of the context, once it is known', async (
   w.tokens = 287_000
   await $.prompt.submit({ text: 'CI passed', origin: { kind: 'plugin', name: 'ci-watch' }, wait: false } as any)
   expect(seen.contexts[0]).toBeUndefined()
-  expect(seen.contexts[1]).toEqual(['from another mod', 'Context: 84k tokens.'])
-  expect(seen.contexts[2]?.[0]).toContain('Context: 287k tokens, over 250k.')
+  expect(seen.contexts[1]).toEqual(['from another mod', 'Context: 84k tokens, under 250k: do not compact.'])
+  expect(seen.contexts[2]?.[0]).toContain('Context: 287k tokens. A compaction pays back after about')
 })
 
 test('a long turn is told once when it goes past each threshold, not in its last request', async ($, on) => {
@@ -470,14 +650,14 @@ test('a long turn is told once when it goes past each threshold, not in its last
   await start($)
   await typed($, 'go')
   const more = [{ id: 'u1', name: 'Read', input: {} }]
-  steps.push({ size: 240_000, toolUses: more }, { size: 260_000, toolUses: more }, { size: 270_000, toolUses: more }, { size: 360_000, toolUses: more })
+  steps.push({ size: 240_000, toolUses: more }, { size: 260_000, toolUses: more }, { size: 270_000, toolUses: more }, { size: 760_000, toolUses: more })
   // A subagent's requests are not the main thread's.
   steps.unshift({ size: 300_000, toolUses: more })
   await request($, 0, 'a1')
   for (let i = 0; i < 4; i += 1) await request($, i)
   expect(seen.told).toHaveLength(2)
-  expect(seen.told[0]).toContain('Context: 260k tokens, over 250k.')
-  expect(seen.told[1]).toContain('Context: 360k tokens, over 350k.')
+  expect(seen.told[0]).toContain('Context: 260k tokens. A compaction pays back')
+  expect(seen.told[1]).toContain('Context: 760k tokens: it is nearly full.')
 })
 
 test('a turn that ends past a threshold leaves it to the next prompt', async ($, on) => {
@@ -685,7 +865,9 @@ test('in a session nobody is at, the mod adds no tool and tells nothing', async 
   const { seen, published } = engine(on)
   await start($, false)
   await typed($, 'hello')
+  await request($)
   expect(seen.contexts).toEqual([undefined])
+  expect(seen.taught).toEqual([])
   expect(seen.registered).toEqual([])
   expect(published()).toBeUndefined()
 })
