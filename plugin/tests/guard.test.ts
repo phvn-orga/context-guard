@@ -19,6 +19,8 @@ type World = {
   autoModel?: string
   /** The window of the model that runs. */
   window?: number
+  /** The size and the window cannot be read. */
+  isUsageBroken?: boolean
   /** The subagents cannot be listed. */
   isAgentListBroken?: boolean
   store?: Record<string, unknown>
@@ -59,7 +61,10 @@ const engine = (on: any, world: World = {}) => {
   on('session.id', () => ({ value: session }))
   on('session.cwd', () => ({ value: '/work/repo' }))
   on('session.info', () => ({ value: { state: { status: w.status } } }))
-  on('session.usage', () => ({ value: { startedAt: 0, context: { window: w.window ?? 1_000_000, ...(w.tokens === undefined ? {} : { tokens: w.tokens }) }, rateLimits: [] } }))
+  on('session.usage', () => {
+    if (w.isUsageBroken) throw new Error('unreadable')
+    return { value: { startedAt: 0, context: { window: w.window ?? 1_000_000, ...(w.tokens === undefined ? {} : { tokens: w.tokens }) }, rateLimits: [] } }
+  })
   on('agent.list', () => {
     if (w.isAgentListBroken) throw new Error('unreadable')
     return { value: w.agents ?? [] }
@@ -595,6 +600,17 @@ test('the agent is told with its first prompt, not with the second, nor by a sub
   await request($, 1)
   await end($)
   await begin($)
+  expect(seen.taught).toHaveLength(1)
+})
+
+test('a read that fails leaves it to be told later', async ($, on) => {
+  const { w, seen } = engine(on)
+  await start($)
+  w.isUsageBroken = true
+  await $.turn.start({ text: 'go', turnId: 't1' } as any)
+  expect(seen.taught).toEqual([])
+  w.isUsageBroken = false
+  await $.turn.start({ text: 'go', turnId: 't2' } as any)
   expect(seen.taught).toHaveLength(1)
 })
 

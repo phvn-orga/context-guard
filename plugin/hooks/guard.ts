@@ -428,8 +428,12 @@ export async function stepStarts($: $) {
 async function teach($: $) {
   if (!isOn || isTaught) return
   isTaught = true
-  const taught = await tell($, standingText(await thresholdsNow($), (await modelNow($)).canChangeModel)).catch(() => null)
-  if (taught === null || taught.deny !== undefined) isTaught = false
+  try {
+    const { deny } = await tell($, standingText(await thresholdsNow($), (await modelNow($)).canChangeModel))
+    if (deny !== undefined) isTaught = false
+  } catch {
+    isTaught = false
+  }
 }
 
 /** After a request of the main thread: its size, told when it goes past a threshold and the turn goes on. */
