@@ -1,6 +1,6 @@
 # context-guard
 
-A Claude Code mod that lets the agent manage its own context. The agent sees how large its context is, compacts it by itself between two steps, and may ask to go on with another model.
+A Claude Code mod that lets the agent manage its own context. The agent sees how large its context is, compacts it by itself between two pieces of work, and may ask to go on with another model.
 
 ## Install
 
@@ -15,18 +15,28 @@ Linux and Windows are both supported.
 
 ## What it does
 
-- **Tells the agent the size of its context**, in one line with each prompt, and during a long turn when a threshold is passed. From the lower threshold, the line also says about how many requests a compaction takes to pay back. The line goes at the end of the conversation, so the prompt cache holds.
-- **Gives the agent a tool to compact**, `mcp__context-guard__compact`. The agent decides when, without asking you. The compaction runs once its turn has ended. If something remains to do at once, the work then resumes by itself.
-- **Checks that the moment is safe**, and refuses otherwise, with the reason.
+- **Tells the agent what a compaction is for**, so that it judges when one is worth it: with the first prompt of a conversation, then again after a compaction or a resume.
+- **Tells it the size of its context**, in one line with each prompt, and during a long turn when a threshold is passed. Both go at the end of the conversation, so the prompt cache holds.
+- **Gives it a tool to compact**, `mcp__context-guard__compact`. The agent decides when, without asking you. The compaction runs once its turn has ended, then the work resumes by itself.
+- **Checks that the moment is safe**, and refuses otherwise, with the reason. When the reason does not depend on what the call says, the call is stopped before the agent writes its note.
 - **Records every compaction**, whoever asked for it.
 
-| Size of the context | What the agent is told to do |
-|---|---|
-| Under 250k tokens | Go on: a compaction is refused, unless it changes the model |
-| From 250k | Send research to subagents. Compact between two topics, when enough work remains to pay it back, and not when the next step works on the files just read |
-| From 350k | Finish the step under way, then compact |
+### What the agent is told
 
-On a model with a smaller window, the thresholds come down to half and three quarters of it.
+A compaction makes the requests that follow it cheaper, so it pays only when enough work is still to come in the conversation. The agent is told to:
+
+- go on without compacting under 250k tokens, unless the work that follows calls for another model (said only when auto-model is installed);
+- above, compact between two pieces of work when a long one follows, such as a new request that just came in;
+- not compact when the work is finished or nearly so;
+- send research to subagents when only its conclusion will be used.
+
+| Size of the context | What the line with each prompt says |
+|---|---|
+| Under 250k tokens | Do not compact |
+| From 250k | About how many requests a compaction takes to pay back, to compare with the work that remains |
+| From three quarters of the model's window | The context is nearly full: compact before going on, if work remains |
+
+On a model with a smaller window, the 250k come down to half of it.
 
 A compaction has a cost: the summary to write, the new context to cache, the files to read again. Each request after it costs less, so it pays back after about 32 to 101 requests at 250k tokens, and 19 to 59 at 350k. The first figure counts a cache read at the API price of Opus 5.6, the second at 0.3 times that price, since its weight in a subscription's usage limit is not published. Both are estimates.
 
@@ -35,18 +45,24 @@ A compaction has a cost: the summary to write, the new context to cache, the fil
 | Field | Content |
 |---|---|
 | `note` | All that has to survive: decisions, state of the work, references. It joins the summary, and replaces the state an earlier summary gave: finished work is left out, decisions and constraints that still hold are kept. |
-| `next` | What remains to do at once. It becomes the prompt that resumes the work. Without it, the session waits for you, and the compaction is refused under the upper threshold. |
+| `next` | The work to go on with, required. It becomes the prompt that resumes the work. To compact with no work to follow, run `/compact` yourself. |
 | `model`, `modelReason` | The model that work calls for, and why, when it is not the one that runs. |
 
 The agent is told to write nothing elsewhere to prepare a compaction: no file, no `CLAUDE.md`, no memory, no issue.
 
 ### When it refuses
 
-- The context is under the lower threshold, and no other model is asked for.
-- The context is between the two thresholds, and nothing remains to do at once.
+Before the note is written:
+
+- The context is under the lower threshold. When auto-model is installed, the agent may call again in the same turn to ask for another model.
 - A subagent or a workflow still runs. A background command or a monitor does not refuse: the agent is told it runs, and so is the summary.
 - A question waits for you: a dialog is open, or an open topic of the [topics](https://github.com/phvn-orga/topics) register has one.
-- A model is asked for with nothing to do at once, or without a reason.
+- A subagent makes the call: only the main conversation can be compacted.
+
+On the whole call, where the checks above run again:
+
+- `note` or `next` is empty.
+- Another model is asked for without a reason, or the one asked for already runs and the context is under the lower threshold.
 - A weaker model is asked for while an open topic calls for more.
 
 A refused call also takes back a compaction accepted earlier in the same turn.
@@ -67,8 +83,7 @@ Set them with `/config` or at install.
 
 | Option | Default | Description |
 |---|---|---|
-| `lowerThreshold` | `250000` | Context size, in tokens, from which the agent delegates research and compacts between two topics, when enough work remains. |
-| `upperThreshold` | `350000` | Context size, in tokens, from which the agent finishes the step under way, then compacts. Under `lowerThreshold`, it counts as equal to it. |
+| `lowerThreshold` | `250000` | Context size, in tokens, from which a compaction may pay. Below it, one is refused unless it changes the model. |
 
 ## State it publishes
 

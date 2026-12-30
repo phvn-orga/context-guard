@@ -1,22 +1,19 @@
 import { expect, test } from 'claude-code/testing'
 
 import type { ContextGuardCompaction, ContextGuardTask } from '../types'
-import { TOOL, askFrom, endedTasks, instructionsText, isWrittenByPerson, openTopicsFrom, paybackOf, ranText, refusalsOf, sizeText, stillRunning, taskOf, thresholdsFrom, tracesText, withinWindow } from '../hooks/rules'
+import { STOPPED_INPUT, TOOL, askFrom, earlyRefusalsOf, endedTasks, instructionsText, isWrittenByPerson, openTopicsFrom, paybackOf, ranText, refusalsOf, sizeText, standingText, stillRunning, stoppedText, taskOf, thresholdsFrom, tracesText } from '../hooks/rules'
 import type { Ask, Situation, TopicView } from '../hooks/rules'
 
 const NOW = 1_800_000_000_000
-const T = { lower: 250_000, upper: 350_000 }
+const T = { lower: 250_000, full: 750_000 }
+const SMALL = { lower: 100_000, full: 150_000 }
 
-test('the thresholds come from the options, 250k and 350k without them, never the upper under the lower', () => {
-  expect(thresholdsFrom({})).toEqual(T)
-  expect(thresholdsFrom({ lowerThreshold: 100_000, upperThreshold: 200_000 })).toEqual({ lower: 100_000, upper: 200_000 })
-  expect(thresholdsFrom({ lowerThreshold: 400_000 })).toEqual({ lower: 400_000, upper: 400_000 })
-  expect(thresholdsFrom({ lowerThreshold: 0, upperThreshold: 'big' })).toEqual(T)
-})
-
-test('a small window brings both thresholds down, a large one leaves them', () => {
-  expect(withinWindow(T, 200_000)).toEqual({ lower: 100_000, upper: 150_000 })
-  expect(withinWindow(T, 1_000_000)).toEqual(T)
+test('the lower threshold comes from the option, 250k without it, and is held to half the window', () => {
+  expect(thresholdsFrom({}, 1_000_000)).toEqual(T)
+  expect(thresholdsFrom({ lowerThreshold: 100_000 }, 1_000_000)).toEqual({ lower: 100_000, full: 750_000 })
+  expect(thresholdsFrom({ lowerThreshold: 900_000 }, 1_000_000)).toEqual({ lower: 500_000, full: 750_000 })
+  for (const lowerThreshold of [0, 'big']) expect(thresholdsFrom({ lowerThreshold }, 1_000_000)).toEqual(T)
+  expect(thresholdsFrom({}, 200_000)).toEqual(SMALL)
 })
 
 test('without auto-model, another model is no reason to compact a small context', () => {
@@ -28,46 +25,53 @@ test('a remote subagent is followed, and blocks', () => {
   expect(refusalsOf(plain, at({ tasks: [remote] }), T)[0]).toContain('r1: port it')
 })
 
-test('the size line says what the size calls for, from each threshold on', () => {
-  expect(sizeText(84_400, T)).toBe('Context: 84k tokens.')
-  expect(sizeText(249_000, T)).toBe('Context: 249k tokens.')
-  const between = sizeText(250_000, T)
-  expect(between).toContain('Context: 250k tokens, over 250k. Send research to subagents')
-  expect(between).toContain('A compaction pays back after about 32 to 101 more requests.')
-  expect(between).toContain('not when the next step works on the files you have just read')
-  const over = sizeText(350_000, T)
-  expect(over).toContain('Context: 350k tokens, over 350k. A compaction pays back after about 19 to 59 more requests. Finish the step under way, then compact')
-  expect(over).not.toContain('files you have just read')
+test('the standing instructions give the threshold in force, and the exception for another model only with auto-model', () => {
+  expect(standingText(T, false)).toBe(
+    "The size of this conversation's context comes with each prompt. A compaction makes the requests that follow it cheaper, so it pays only when enough work is still to come here. Under 250k tokens, go on without compacting. Above, compact between two pieces of work when a long one follows, such as a new request that just came in. When the work is finished or nearly so, do not compact: this conversation may not be used again. Send research to subagents when only its conclusion will be used.",
+  )
+  expect(standingText(T, true)).toContain('Under 250k tokens, go on without compacting, unless the work that follows calls for another model. Above,')
+  expect(standingText(SMALL, false)).toContain('Under 100k tokens')
+})
+
+test('the size line says not to compact, then what a compaction takes to pay back, then that the context is nearly full', () => {
+  expect(sizeText(84_400, T, false)).toBe('Context: 84k tokens, under 250k: do not compact.')
+  expect(sizeText(249_000, T, true)).toBe('Context: 249k tokens, under 250k: do not compact, unless the work that follows calls for another model.')
+  for (const canChangeModel of [true, false]) {
+    expect(sizeText(250_000, T, canChangeModel)).toBe('Context: 250k tokens. A compaction pays back after about 32 to 101 more requests: compare with the work that remains.')
+    expect(sizeText(749_000, T, canChangeModel)).toContain('A compaction pays back after about')
+    expect(sizeText(750_000, T, canChangeModel)).toBe('Context: 750k tokens: it is nearly full. If work remains, compact before going on.')
+  }
+  expect(sizeText(99_000, SMALL, false)).toBe('Context: 99k tokens, under 100k: do not compact.')
+  expect(sizeText(150_000, SMALL, false)).toContain('nearly full')
 })
 
 test('a compaction pays back sooner the larger the context, and never when it frees less than what is read again', () => {
   expect([150_000, 200_000, 250_000, 300_000, 400_000].map(paybackOf)).toEqual([[117, 379], [49, 159], [32, 101], [23, 74], [16, 49]])
   expect(paybackOf(114_000)).toBeNull()
-  const small = sizeText(100_000, withinWindow(T, 200_000))
-  expect(small).toContain('over 100k. Send research to subagents')
-  expect(small).toContain('At this size, a compaction costs more than it saves.')
+  expect(sizeText(100_000, SMALL, false)).toBe('Context: 100k tokens. At this size, a compaction costs more than it saves.')
 })
 
-test("the tool's description reaches the model whole, with when a compaction is worth it and what the note leaves out", () => {
+test("the tool's description reaches the model whole, and leaves when to compact to the instructions", () => {
   expect(TOOL.description.length).toBeLessThan(4096)
-  expect(TOOL.description).toContain('compact only when enough work remains')
   expect(TOOL.description).toContain('leave out what is finished')
-  expect(TOOL.description).toContain('refused under the upper threshold')
+  expect(TOOL.description).not.toContain('threshold')
+  expect(TOOL.description).not.toContain('refused')
+  expect(TOOL.inputSchema.required).toEqual(['note', 'next'])
 })
 
-test('a call is read, and refused when its note is empty or its model comes without work or reason', () => {
-  expect(askFrom({ note: ' the plan ' })).toEqual({ note: 'the plan', next: null, asked: null })
+test('a call is read, and refused when its note or its next is empty, or its model comes without a reason', () => {
+  expect(askFrom({ note: ' the plan ', next: ' the tests ' })).toEqual({ note: 'the plan', next: 'the tests', asked: null })
   expect(askFrom({ note: 'n', next: 'rename', model: 'haiku', modelReason: 'thirty renames' })).toEqual({ note: 'n', next: 'rename', asked: { model: 'haiku', reason: 'thirty renames' } })
   const error = (input: object) => (askFrom(input) as { error: string }).error
   expect(error({ note: ' ' })).toContain('note is empty')
-  expect(error({ note: 'n', model: 'haiku', modelReason: 'r' })).toContain('next names none')
+  for (const input of [{ note: 'n' }, { note: 'n', next: ' ' }, { note: 'n', model: 'haiku', modelReason: 'r' }]) expect(error(input)).toContain('next is empty')
   expect(error({ note: 'n', next: 'x', model: 'haiku' })).toContain('modelReason is empty')
   expect(error({ note: 'n', next: 'x', model: 'gpt', modelReason: 'r' })).toContain('model is one of haiku')
 })
 
 const topic = (label: string, model: TopicView['model'], questions: string[] = []): TopicView => ({ label, model, questions })
 const at = (over: Partial<Situation & { tokens: number | null; current: 'haiku' | 'sonnet' | 'opus' | null; canChangeModel: boolean }> = {}) => ({ agents: [], tasks: [], isAsking: false, topics: [], tokens: 400_000, current: 'opus' as const, canChangeModel: true, ...over })
-const plain: Ask = { note: 'n', next: null, asked: null }
+const plain: Ask = { note: 'n', next: 'x', asked: null }
 const on = (model: 'haiku' | 'sonnet' | 'opus' | 'fable'): Ask => ({ note: 'n', next: 'x', asked: { model, reason: 'r' } })
 const task = (over: Partial<ContextGuardTask> = {}): ContextGuardTask => ({ id: 'b1', tool: 'Bash', description: 'the build', endsAt: null, ...over })
 
@@ -75,21 +79,22 @@ test('a compaction is accepted over the lower threshold, refused under it or whe
   expect(refusalsOf(plain, at(), T)).toEqual([])
   expect(refusalsOf(plain, at({ tokens: 90_000 }), T)).toEqual(['the context holds 90k tokens, under the 250k from which a compaction pays: go on.'])
   expect(refusalsOf(plain, at({ tokens: null }), T)).toHaveLength(1)
+  expect(refusalsOf(plain, at({ tokens: 250_000 }), T)).toEqual([])
+  expect(refusalsOf(plain, at({ tokens: 120_000 }), SMALL)).toEqual([])
 })
 
-test('between the two thresholds, a compaction is refused when nothing remains to do at once; from the upper one it is accepted', () => {
-  const going: Ask = { ...plain, next: 'write the tests' }
-  for (const tokens of [250_000, 349_999]) {
-    expect(refusalsOf(plain, at({ tokens }), T)).toEqual(['next is empty: under 350k tokens, a compaction pays only through the work that follows at once. Give that work in next, or end your turn without compacting.'])
-    expect(refusalsOf(going, at({ tokens }), T)).toEqual([])
-  }
-  expect(refusalsOf(plain, at({ tokens: 350_000 }), T)).toEqual([])
-  // Under the lower one, its own reason alone.
-  expect(refusalsOf(plain, at({ tokens: 249_999 }), T)).toHaveLength(1)
-  const small = withinWindow(T, 200_000)
-  expect(refusalsOf(plain, at({ tokens: 120_000 }), small)[0]).toContain('next is empty: under 150k tokens')
-  expect(refusalsOf(going, at({ tokens: 120_000 }), small)).toEqual([])
-  expect(refusalsOf(plain, at({ tokens: 150_000 }), small)).toEqual([])
+test('a call that begins is refused for what does not depend on its arguments, its size left out when it was already said', () => {
+  expect(earlyRefusalsOf(at(), T, false)).toEqual([])
+  expect(earlyRefusalsOf(at({ tokens: 90_000 }), T, false)).toHaveLength(1)
+  expect(earlyRefusalsOf(at({ tokens: 90_000 }), T, true)).toEqual([])
+  expect(earlyRefusalsOf(at({ tokens: 90_000, isAsking: true }), T, true)).toHaveLength(1)
+  // Were a stopped call taken for a whole one, it would still be refused.
+  expect(askFrom(STOPPED_INPUT)).toHaveProperty('error')
+})
+
+test('a stopped call says so, and only tells to call again for another model when that gets past the refusal', () => {
+  expect(stoppedText(['it is small.'], false)).toBe('No compaction: it is small. The call was stopped before its note was written, and a placeholder stands for it. The compaction can wait.')
+  expect(stoppedText(['it is small.'], true)).toContain('Only if the work that follows calls for another model, call again with model.')
 })
 
 test('another model is worth a compaction whatever the size; the one that runs is not', () => {
@@ -112,6 +117,7 @@ test('running subagents, workflows and waiting questions each refuse, all said a
   expect(said[1]).toContain('a workflow or a remote subagent still runs (w1: review)')
   expect(said[2]).toContain("a question is open on the person's screen")
   expect(said[3]).toContain('the topic "cache" (Redis or in memory?)')
+  for (const question of said.slice(2)) expect(question.toLowerCase()).toContain('as it is, and wait for the answer')
 })
 
 test("the topics mod's open topics are read with their level and questions; anything else reads as none", () => {

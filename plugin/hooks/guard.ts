@@ -1,6 +1,7 @@
 // What the mod does with the engine: tells the main thread the size of its
-// context, takes its request for a compaction, runs it once the turn has
-// ended and resumes the work, and records every compaction, its own or not.
+// context and what a compaction is for, takes its request for one, runs it once
+// the turn has ended and resumes the work, and records every compaction, its own
+// or not. A request that would be refused whatever it says is stopped as it begins.
 //
 // The engine refuses a compaction while a turn runs, so a request waits in
 // the mod's state for the turn's end. `session.compact` and `classic.Stop`
@@ -19,9 +20,12 @@ import {
   DROPPED_TEXT,
   TOOL,
   TRACES_KEEP,
+  STOPPED_INPUT,
+  TOOL_FULL_NAME,
   acceptedText,
   askFrom,
   blockersOf,
+  earlyRefusalsOf,
   endedTasks,
   familyOf,
   instructionsText,
@@ -35,11 +39,12 @@ import {
   resumeAfterPersonText,
   refusalsOf,
   sizeText,
+  standingText,
   stillRunning,
+  stoppedText,
   taskOf,
   thresholdsFrom,
   tracesText,
-  withinWindow,
 } from './rules'
 import type { Situation, Thresholds } from './rules'
 
@@ -58,7 +63,7 @@ declare module 'claude-code' {
 const askedModel = atom({ plugin: 'context-guard', key: 'askedModel' } as const, null as ContextGuardAskedModel | null)
 // Change the tag when the fields change: a value an earlier version stored outlives a reload.
 const EMPTY: ContextGuardWatch = { session: null, pending: null, tasks: [] }
-const watch = atom({ plugin: 'context-guard', key: 'watch' } as const, EMPTY, { shape: 'watch-1' })
+const watch = atom({ plugin: 'context-guard', key: 'watch' } as const, EMPTY, { shape: 'watch-2' })
 // Plain too: other mods show it.
 const compactions = atom({ plugin: 'context-guard', key: 'compactions' } as const, [] as ContextGuardCompaction[])
 
@@ -66,10 +71,10 @@ function patch($: $, change: Partial<ContextGuardWatch>) {
   return update($, watch, w => ({ ...w, ...change }))
 }
 
-let thresholds: Thresholds = thresholdsFrom({})
+let options: Readonly<Record<string, unknown>> = {}
 
-export function readOptions(options: Readonly<Record<string, unknown>>) {
-  thresholds = thresholdsFrom(options)
+export function readOptions(given: Readonly<Record<string, unknown>>) {
+  options = given
 }
 
 // ---- What lives only as long as the module ----
@@ -88,6 +93,12 @@ let isStopped = false
 let last: { tokens: number | null; model: string | null } = { tokens: null, model: null }
 // The level of the last size the agent was told: a long turn is told again only past the next threshold.
 let toldLevel = 0
+// The agent was told what a compaction is for, in the conversation as it stands.
+let isTaught = false
+// The calls stopped as they began, by id, with what each is answered.
+const stoppedCalls = new Map<string, string>()
+// The size stopped a call of this turn, which may be made again for another model.
+let isSizeSaid = false
 // The files the running turn wrote.
 let files: string[] = []
 // The trace whose size and model after wait for the next response.
@@ -104,7 +115,7 @@ async function sizeNow($: $): Promise<number | null> {
 
 // The thresholds for the model that runs.
 async function thresholdsNow($: $): Promise<Thresholds> {
-  return withinWindow(thresholds, (await $.session.usage()).context.window)
+  return thresholdsFrom(options, (await $.session.usage()).context.window)
 }
 
 /** A row the agent reads and the person does not see; it rides the next request. */
@@ -145,6 +156,7 @@ async function enter($: $): Promise<boolean> {
 export function forget() {
   last = { tokens: null, model: last.model }
   toldLevel = 0
+  isTaught = false
   unmeasured = null
 }
 
@@ -181,28 +193,93 @@ async function modelNow($: $) {
   return { current: familyOf(picker?.value?.applied?.model) ?? familyOf(last.model), canChangeModel: Boolean(picker) }
 }
 
+const SUBAGENT_REFUSAL = `${TOOL.name} is the main thread's: a subagent's context goes with it.`
+
 /** The agent's call. */
-export async function onTool($: $, input: unknown, agentId: string | undefined) {
-  if (agentId !== undefined) return { deny: `${TOOL.name} is the main thread's: a subagent's context goes with it.` }
+export async function onTool($: $, input: any, agentId: string | undefined) {
+  const stopped = stoppedCalls.get(input.tool_use_id)
+  stoppedCalls.delete(input.tool_use_id)
+  if (agentId !== undefined) return { deny: stopped ?? SUBAGENT_REFUSAL }
+  if (stopped !== undefined) return refuse($, stopped)
   const ask = askFrom(input)
-  if ('error' in ask) return { deny: ask.error }
+  if ('error' in ask) return refuse($, ask.error)
   const now = { ...(await situation($)), tokens: await sizeNow($), ...(await modelNow($)) }
   const refusals = refusalsOf(ask, now, await thresholdsNow($))
-  if (refusals.length > 0) {
-    // The last call counts: one accepted earlier in the turn does not run after this answer.
-    await patch($, { pending: null })
-    return { deny: refusalText(refusals) }
-  }
+  if (refusals.length > 0) return refuse($, refusalText(refusals))
   await patch($, { pending: { ...ask, files: null } })
   return { result: acceptedText(ask, lastingTasks(now.tasks)) }
+}
+
+// The last call counts: one accepted earlier in the turn does not run after this answer.
+async function refuse($: $, why: string) {
+  await patch($, { pending: null })
+  return { deny: why }
+}
+
+// What a call that begins is refused with whatever its arguments, which are not written yet; null when they decide.
+async function earlyRefusal($: $, agentId: string | undefined): Promise<string | null> {
+  if (agentId !== undefined) return SUBAGENT_REFUSAL
+  const now = { ...(await situation($)), tokens: await sizeNow($) }
+  const limits = await thresholdsNow($)
+  const { canChangeModel } = await modelNow($)
+  const reasons = earlyRefusalsOf(now, limits, canChangeModel && isSizeSaid)
+  if (reasons.length === 0) return null
+  const isSmall = now.tokens === null || now.tokens < limits.lower
+  if (isSmall) isSizeSaid = true
+  return stoppedText(reasons, isSmall && canChangeModel)
+}
+
+const parsed = (json: string): unknown => {
+  try {
+    return JSON.parse(json || '{}')
+  } catch {
+    return {}
+  }
+}
+
+/**
+ * The response to a request of any loop. It passes unchanged, up to a call of
+ * the tool that would be refused whatever its arguments: that call is given
+ * placeholder ones and the response ends there, before the note is written.
+ */
+export async function* respond($: $, e: any, next: any): AsyncGenerator<any, any> {
+  if (!isOn) return yield* next(e)
+  let answer = ''
+  const calls: { name: string; json: string }[] = []
+  const stream = next(e)
+  for await (const chunk of stream) {
+    if (chunk.kind === 'text') answer += chunk.text
+    if (chunk.kind === 'input' && calls.length > 0) calls.at(-1)!.json += chunk.json
+    if (chunk.kind === 'tool') {
+      // A check that fails leaves the call to the one on the whole of it.
+      const refusal = chunk.name === TOOL_FULL_NAME ? await earlyRefusal($, e.agentId).catch(() => null) : null
+      if (refusal !== null) {
+        // Kept first: the engine runs the call as soon as it has the chunks.
+        stoppedCalls.set(chunk.id, refusal)
+        const { index, id, name } = chunk
+        // Without the engine's `ref`, which stands for the call it was still receiving.
+        yield { kind: 'tool', index, id, name }
+        yield { kind: 'input', index, json: JSON.stringify(STOPPED_INPUT) }
+        yield { kind: 'stop', stopReason: 'tool_use', usage: null }
+        // Leaving the loop closes the stream beneath, and the model's request with it.
+        const toolUses = [...calls.map(c => ({ name: c.name, input: parsed(c.json) })), { name, input: STOPPED_INPUT }]
+        return { turnId: e.turnId, index: e.index, answer, toolUses, stopReason: 'tool_use', usage: null }
+      }
+      calls.push({ name: chunk.name, json: '' })
+    }
+    yield chunk
+  }
+  return await stream.result
 }
 
 // ---- Running it ----
 
 /** `turn.start` of the main thread. */
-export function turnStarted() {
+export async function turnStarted($: $) {
   isTurnRunning = true
+  isSizeSaid = false
   files = []
+  await teach($)
 }
 
 /** `turn.complete` of the main thread, once the other hooks are done. */
@@ -237,7 +314,7 @@ async function run($: $) {
   if (ran !== null) return giveUp($, pending, ran.failure)
   const { next } = pending
   await record($, { by: 'agent', note: pending.note, next: pending.next, asked: pending.asked, files: pending.files ?? [] }, before)
-  await resume($, pending.asked, next !== null && hasPersonWritten ? resumeAfterPersonText(next) : next)
+  await resume($, pending.asked, hasPersonWritten ? resumeAfterPersonText(next) : next)
 }
 
 // The compaction itself: null once it ran, `turn` when one runs, `stopped` by the person, or why it failed.
@@ -273,9 +350,8 @@ async function drop($: $, why: string) {
 }
 
 // What auto-model reads of a prompt that resumes the work is written before it.
-async function resume($: $, asked: ContextGuardAskedModel | null, text: string | null) {
+async function resume($: $, asked: ContextGuardAskedModel | null, text: string) {
   await update($, askedModel, () => asked)
-  if (text === null) return
   const refusal = await $.prompt.submit({ text }).then(
     r => r.drop,
     err => (err instanceof Error ? err.message : String(err)),
@@ -285,10 +361,8 @@ async function resume($: $, asked: ContextGuardAskedModel | null, text: string |
   await tell($, `This prompt of yours was refused, so the work did not resume: ${text}`)
 }
 
-// The compaction did not run: the agent, which ended its turn for it, goes on
-// all the same when something remained to do.
+// The compaction did not run: the agent, which ended its turn for it, goes on all the same.
 async function giveUp($: $, pending: ContextGuardPending, why: string) {
-  if (pending.next === null) return drop($, why)
   await patch($, { pending: null })
   await resume($, null, notRunText(why, pending.next))
 }
@@ -334,7 +408,7 @@ async function readPrompt($: $, e: any, isBefore: boolean) {
   if (tokens !== null) {
     const limits = await thresholdsNow($)
     toldLevel = levelOf(tokens, limits)
-    lines.push(sizeText(tokens, limits))
+    lines.push(sizeText(tokens, limits, (await modelNow($)).canChangeModel))
   }
   return { lines, dropped }
 }
@@ -346,6 +420,20 @@ export async function stepStarts($: $) {
   if (!isOn) return
   await notice($, { by: 'engine' })
   commanded = null
+  await teach($)
+}
+
+// What a compaction is for, told once. At the turn's start, it goes with the
+// turn's first request, whoever sent the prompt; during a request, with the next.
+async function teach($: $) {
+  if (!isOn || isTaught) return
+  isTaught = true
+  try {
+    const { deny } = await tell($, standingText(await thresholdsNow($), (await modelNow($)).canChangeModel))
+    if (deny !== undefined) isTaught = false
+  } catch {
+    isTaught = false
+  }
 }
 
 /** After a request of the main thread: its size, told when it goes past a threshold and the turn goes on. */
@@ -359,7 +447,7 @@ export async function stepEnded($: $, model: string | undefined, goesOn: boolean
   const level = levelOf(tokens, limits)
   if (level <= toldLevel || !goesOn) return
   toldLevel = level
-  await tell($, sizeText(tokens, limits))
+  await tell($, sizeText(tokens, limits, (await modelNow($)).canChangeModel))
 }
 
 // ---- Tool calls: the files the turn writes, the background tasks ----
@@ -398,6 +486,7 @@ const PREFIX = 'compaction:'
 async function record($: $, c: Pick<ContextGuardCompaction, 'by' | 'mod' | 'note' | 'next' | 'asked' | 'files'>, before: typeof last) {
   last = { tokens: null, model: before.model }
   toldLevel = 0
+  isTaught = false
   const [at, session, cwd] = await Promise.all([$.clock.now(), $.session.id(), $.session.cwd()])
   const trace: ContextGuardCompaction = { at, session, cwd, ...c, tokensBefore: before.tokens, tokensAfter: null, modelBefore: before.model, modelAfter: null }
   const key = `${PREFIX}${at}:${session}`

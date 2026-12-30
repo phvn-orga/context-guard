@@ -1,10 +1,10 @@
 // The mod's root: wires the engine's events to guard.ts. Each hook hears the
-// main thread alone, and never keeps an event from going on: only the tool
-// refuses, and it says why.
+// main thread alone, but for a subagent's call of the tool. None keeps an event
+// from going on: only the tool refuses, and it says why.
 
 import type { Register } from 'claude-code'
 
-import { compactCommanded, forget, idle, listTraces, loaded, onPrompt, onTool, queued, readOptions, restore, start, stepEnded, stepStarts, stopped, toolEnded, turnEnded, turnStarted } from './guard'
+import { compactCommanded, forget, idle, listTraces, loaded, onPrompt, onTool, queued, readOptions, respond, restore, start, stepEnded, stepStarts, stopped, toolEnded, turnEnded, turnStarted } from './guard'
 
 export const register: Register = (on, options) => {
   readOptions(options)
@@ -45,15 +45,15 @@ export const register: Register = (on, options) => {
     return r
   }).catch(($, e, next) => next(e))
 
-  on('turn.start', ($, e, next) => {
-    if (e.agentId === undefined) turnStarted()
+  on('turn.start', async ($, e, next) => {
+    if (e.agentId === undefined) await turnStarted($).catch(() => undefined)
     return next(e)
   })
 
   on('turn.step', async function* ($, e, next) {
-    if (e.agentId !== undefined) return yield* next(e)
+    if (e.agentId !== undefined) return yield* respond($, e, next)
     await stepStarts($).catch(() => undefined)
-    const r = yield* next(e)
+    const r = yield* respond($, e, next)
     await stepEnded($, r?.usage?.model, (r?.toolUses?.length ?? 0) > 0).catch(() => undefined)
     return r
   })
