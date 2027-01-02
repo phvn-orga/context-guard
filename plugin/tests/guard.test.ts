@@ -674,6 +674,26 @@ test('a turn that comes before the compaction is not given the work, even when a
   expect(seen.told).toEqual([])
 })
 
+test('the turn that shares the work is published with it and the model asked for, and so is the next one when it was stopped before a response', async ($, on) => {
+  const world = engine(on)
+  const { w, seen, clock, state } = world
+  const shared = (turnId: string) => ({ turnId, work: 'rename them', asked: { model: 'haiku', reason: 'thirty renames' } })
+  await start($)
+  waits(w)
+  await compactingTurn($, clock, { next: 'rename them', model: 'haiku', modelReason: 'thirty renames' })
+  await $.turn.start({ text: 'what is left?', turnId: 't2' } as any)
+  expect(state.sharedTurn).toEqual(shared('t2'))
+  await end($, 'aborted')
+  // The row still waits for a request.
+  await $.turn.start({ text: 'go on', turnId: 't3' } as any)
+  expect(state.sharedTurn).toEqual(shared('t3'))
+  expect(seen.told.filter(text => text.includes('rename them'))).toHaveLength(1)
+  await request($)
+  await end($)
+  await $.turn.start({ text: 'thanks', turnId: 't4' } as any)
+  expect(state.sharedTurn).toEqual(shared('t3'))
+})
+
 test('a turn that starts before the mod hears that the compaction ran is given the work all the same', async ($, on) => {
   const { w, seen, clock } = engine(on)
   await start($)

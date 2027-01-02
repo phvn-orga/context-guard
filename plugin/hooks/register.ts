@@ -46,7 +46,7 @@ export const register: Register = (on, options) => {
   }).catch(($, e, next) => next(e))
 
   on('turn.start', async ($, e, next) => {
-    if (e.agentId === undefined) await turnStarted($).catch(() => undefined)
+    if (e.agentId === undefined) await turnStarted($, e.turnId).catch(() => undefined)
     return next(e)
   })
 

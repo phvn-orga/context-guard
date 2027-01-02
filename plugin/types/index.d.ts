@@ -7,6 +7,15 @@ export type ContextGuardFamily = 'haiku' | 'sonnet' | 'opus' | 'fable'
 /** The model the agent asked for with a compaction, for the work it goes on with, and why, in its words. */
 export type ContextGuardAskedModel = { model: ContextGuardFamily; reason: string }
 
+/** A turn another prompt started, which the work left before a compaction joined. */
+export type ContextGuardSharedTurn = {
+  turnId: string
+  /** The work, as the agent reads it. */
+  work: string
+  /** The model asked for with the compaction; null when it asked for none. */
+  asked: ContextGuardAskedModel | null
+}
+
 /** Who asked for a compaction: the agent with this mod's tool, the person with `/compact`, another mod, the engine during a turn, or unknown. */
 export type ContextGuardAsker = 'agent' | 'person' | 'mod' | 'engine' | 'unknown'
 
@@ -71,9 +80,14 @@ declare module 'claude-code' {
        * none. Written before each prompt this mod submits to resume the work:
        * it holds for that prompt alone, which `prompt.submit` tells by its
        * origin, `{ kind: 'plugin', name: 'context-guard' }`. Work that joins
-       * the turn of another prompt has no such prompt: nothing asks for its model.
+       * the turn of another prompt has no such prompt: see `sharedTurn`.
        */
       askedModel: ContextGuardAskedModel | null
+      /**
+       * The last turn the work joined, written at its `turn.start`, so before
+       * its first request. It holds for the turn of that `turnId` alone.
+       */
+      sharedTurn: ContextGuardSharedTurn | null
       /**
        * The compactions of the current conversation, the oldest first, those
        * before a resume included. The last one's size and model after it are

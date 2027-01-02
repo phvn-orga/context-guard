@@ -75,7 +75,7 @@ A prompt that arrives during the compaction (yours, an approval, another mod's m
 
 The mod does not change the model itself: it publishes the one asked for, and [auto-model](https://github.com/phvn-orga/auto-model) (0.4.0 or later) runs the work that resumes on it. Without auto-model, the model stays, and asking for another one does not lift the lower threshold.
 
-When a prompt arrived during the compaction, the turn it shares with the work runs on the model of that prompt, not on the one asked for.
+When a prompt arrived during the compaction, the turn it shares with the work still runs on the model asked for. This takes auto-model 0.8.0 or later, which also reads the work to pick the effort.
 
 ## Command
 
@@ -96,6 +96,7 @@ For other mods. Types are in `plugin/types/index.d.ts`.
 | Key | Content |
 |---|---|
 | `askedModel` | The model asked for with the last compaction, as `{ model, reason }`, or null. Written before each prompt the mod sends to resume the work, and valid for that prompt alone: `prompt.submit` tells it by its origin, `{ kind: 'plugin', name: 'context-guard' }`. |
+| `sharedTurn` | The last turn the work shared with a prompt that arrived during the compaction, as `{ turnId, work, asked }`, or null. Written before that turn's first request, and valid for that turn alone. |
 | `compactions` | The compactions of the current conversation, the oldest first, those before a resume included: when, who asked, the size and the model before and after, the note, what remained to do, the files written. The size and the model after are null until the next response gives them. |
 | `watch` | The mod's own bookkeeping: the compaction asked for, the background tasks that run. |
 

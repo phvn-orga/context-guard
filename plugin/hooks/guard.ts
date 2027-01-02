@@ -20,7 +20,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
 
-import type { ContextGuardAskedModel, ContextGuardAsker, ContextGuardCompaction, ContextGuardPending, ContextGuardWatch } from '../types'
+import type { ContextGuardAskedModel, ContextGuardAsker, ContextGuardCompaction, ContextGuardPending, ContextGuardSharedTurn, ContextGuardWatch } from '../types'
 import {
   DROPPED_TEXT,
   TOOL,
@@ -67,6 +67,7 @@ declare module 'claude-code' {
 
 // Plain, with no shape tag: auto-model reads it as it is.
 const askedModel = atom({ plugin: 'context-guard', key: 'askedModel' } as const, null as ContextGuardAskedModel | null)
+const sharedTurn = atom({ plugin: 'context-guard', key: 'sharedTurn' } as const, null as ContextGuardSharedTurn | null)
 // Change the tag when the fields change: a value an earlier version stored outlives a reload.
 const EMPTY: ContextGuardWatch = { session: null, pending: null, tasks: [] }
 const watch = atom({ plugin: 'context-guard', key: 'watch' } as const, EMPTY, { shape: 'watch-2' })
@@ -95,6 +96,8 @@ let hasPersonWritten = false
 // The work to resume, from the compaction on, until a turn or a prompt of the mod takes it.
 type Work = { text: string; asked: ContextGuardAskedModel | null }
 let left: Work | null = null
+// The work given as a row, until a response shows that a request carried it: a turn stopped before leaves it to the next.
+let given: Work | null = null
 // A prompt of the person is dropping the request, and the person pressed Stop since the compaction was asked for.
 let isDropping = false
 let isStopped = false
@@ -157,6 +160,7 @@ async function enter($: $): Promise<boolean> {
   if ((await read($, watch)).session === id) return false
   forget()
   left = null
+  given = null
   await patch($, { session: id, pending: null })
   await publish($)
   return true
@@ -285,13 +289,16 @@ export async function* respond($: $, e: any, next: any): AsyncGenerator<any, any
 // ---- Running it ----
 
 /** `turn.start` of the main thread. */
-export async function turnStarted($: $) {
+export async function turnStarted($: $, turnId: string) {
   isTurnRunning = true
   isSizeSaid = false
   files = []
   await teach($)
   // The turn may start before the engine answers for the compaction: the size, known until then and gone, tells that it ran.
   if (left && (!isCompacting || (last.tokens !== null && (await sizeNow($)) === null))) await join($)
+  // Before the turn's first request, where auto-model picks its model.
+  const work = given
+  if (work) await update($, sharedTurn, () => ({ turnId, work: work.text, asked: work.asked }))
 }
 
 /** `turn.complete` of the main thread, once the other hooks are done. */
@@ -376,7 +383,8 @@ async function join($: $) {
   left = null
   if (!work) return
   const isGiven = await tell($, resumeFirstText(work.text)).then(r => r.deny === undefined, () => false)
-  if (!isGiven) left = { ...work, text: resumeLaterText(work.text) }
+  if (isGiven) given = work
+  else left = { ...work, text: resumeLaterText(work.text) }
 }
 
 // Submits the work, unless a prompt that waited goes first: the session is then
@@ -483,6 +491,7 @@ async function teach($: $) {
 /** After a request of the main thread: its size, told when it goes past a threshold and the turn goes on. */
 export async function stepEnded($: $, model: string | undefined, goesOn: boolean) {
   if (!isOn) return
+  if (model !== undefined) given = null
   const tokens = await sizeNow($)
   last = { tokens, model: model ?? last.model }
   await measure($)
