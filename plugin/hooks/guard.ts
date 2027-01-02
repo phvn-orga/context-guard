@@ -262,6 +262,7 @@ export async function* respond($: $, e: any, next: any): AsyncGenerator<any, any
   const calls: { name: string; json: string }[] = []
   const stream = next(e)
   for await (const chunk of stream) {
+    if (e.agentId === undefined && ['text', 'thinking', 'tool'].includes(chunk.kind)) given = null
     if (chunk.kind === 'text') answer += chunk.text
     if (chunk.kind === 'input' && calls.length > 0) calls.at(-1)!.json += chunk.json
     if (chunk.kind === 'tool') {
@@ -491,7 +492,6 @@ async function teach($: $) {
 /** After a request of the main thread: its size, told when it goes past a threshold and the turn goes on. */
 export async function stepEnded($: $, model: string | undefined, goesOn: boolean) {
   if (!isOn) return
-  if (model !== undefined) given = null
   const tokens = await sizeNow($)
   last = { tokens, model: model ?? last.model }
   await measure($)
