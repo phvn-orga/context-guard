@@ -206,9 +206,12 @@ export const instructionsText = (note: string, tasks: readonly ContextGuardTask[
 /** The prompt that resumes the work when the compaction did not run. */
 export const notRunText = (why: string, next: string | null): string => `The compaction you asked for did not run: ${why}${next === null ? '' : `\n\nWhat you had left to do: ${next}`}`
 
-/** The prompt that resumes the work when the person wrote during the compaction: their words may have changed the plan. */
-export const resumeAfterPersonText = (next: string): string =>
-  `Before the compaction, you had this left to do: ${next}\n\nThe person wrote since. Do it only if it still agrees with what they said.`
+/** The row that gives the work to resume to the turn other prompts started. `work`: what the mod's own prompt would have said. */
+export const resumeFirstText = (work: string): string =>
+  `One or more prompts arrived before you could resume your work, and started this turn. Read them all, do the work below first, then handle them. When the person's words change or cancel this work, follow them.\n\nThe work to resume: ${work}`
+
+/** The prompt that resumes the work when the turn that went first could not be given it. */
+export const resumeLaterText = (work: string): string => `Resume the work below, only if it still agrees with what the person wrote since.\n\n${work}`
 
 export const DROPPED_TEXT = 'The compaction you asked for is dropped: this prompt came first. Ask again when it is due.'
 

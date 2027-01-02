@@ -10,12 +10,17 @@
 // compaction to the next response, and the background tasks are followed from
 // the calls that start them and the notifications that end them.
 //
+// Prompts that arrive during a compaction wait for its end, then go ahead of any
+// prompt the mod submits: in one turn when they come from the same source, else
+// one by one. So the work to resume joins the first turn they start, and is a
+// prompt of the mod only when none waits.
+//
 // register.ts wires the engine's events to the functions below.
 
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
 
-import type { ContextGuardAskedModel, ContextGuardAsker, ContextGuardCompaction, ContextGuardPending, ContextGuardWatch } from '../types'
+import type { ContextGuardAskedModel, ContextGuardAsker, ContextGuardCompaction, ContextGuardPending, ContextGuardSharedTurn, ContextGuardWatch } from '../types'
 import {
   DROPPED_TEXT,
   TOOL,
@@ -36,7 +41,8 @@ import {
   openTopicsFrom,
   ranText,
   refusalText,
-  resumeAfterPersonText,
+  resumeFirstText,
+  resumeLaterText,
   refusalsOf,
   sizeText,
   standingText,
@@ -61,6 +67,7 @@ declare module 'claude-code' {
 
 // Plain, with no shape tag: auto-model reads it as it is.
 const askedModel = atom({ plugin: 'context-guard', key: 'askedModel' } as const, null as ContextGuardAskedModel | null)
+const sharedTurn = atom({ plugin: 'context-guard', key: 'sharedTurn' } as const, null as ContextGuardSharedTurn | null)
 // Change the tag when the fields change: a value an earlier version stored outlives a reload.
 const EMPTY: ContextGuardWatch = { session: null, pending: null, tasks: [] }
 const watch = atom({ plugin: 'context-guard', key: 'watch' } as const, EMPTY, { shape: 'watch-2' })
@@ -86,6 +93,11 @@ let isTurnRunning = false
 // A compaction of this mod is under way, and the person sent a prompt since it was asked of the engine.
 let isCompacting = false
 let hasPersonWritten = false
+// The work to resume, from the compaction on, until a turn or a prompt of the mod takes it.
+type Work = { text: string; asked: ContextGuardAskedModel | null }
+let left: Work | null = null
+// The work given as a row, until a response shows that a request carried it: a turn stopped before leaves it to the next.
+let given: Work | null = null
 // A prompt of the person is dropping the request, and the person pressed Stop since the compaction was asked for.
 let isDropping = false
 let isStopped = false
@@ -147,6 +159,8 @@ async function enter($: $): Promise<boolean> {
   const id = await $.session.id()
   if ((await read($, watch)).session === id) return false
   forget()
+  left = null
+  given = null
   await patch($, { session: id, pending: null })
   await publish($)
   return true
@@ -248,6 +262,7 @@ export async function* respond($: $, e: any, next: any): AsyncGenerator<any, any
   const calls: { name: string; json: string }[] = []
   const stream = next(e)
   for await (const chunk of stream) {
+    if (e.agentId === undefined && ['text', 'thinking', 'tool'].includes(chunk.kind)) given = null
     if (chunk.kind === 'text') answer += chunk.text
     if (chunk.kind === 'input' && calls.length > 0) calls.at(-1)!.json += chunk.json
     if (chunk.kind === 'tool') {
@@ -275,11 +290,16 @@ export async function* respond($: $, e: any, next: any): AsyncGenerator<any, any
 // ---- Running it ----
 
 /** `turn.start` of the main thread. */
-export async function turnStarted($: $) {
+export async function turnStarted($: $, turnId: string) {
   isTurnRunning = true
   isSizeSaid = false
   files = []
   await teach($)
+  // The turn may start before the engine answers for the compaction: the size, known until then and gone, tells that it ran.
+  if (left && (!isCompacting || (last.tokens !== null && (await sizeNow($)) === null))) await join($)
+  // Before the turn's first request, where auto-model picks its model.
+  const work = given
+  if (work) await update($, sharedTurn, () => ({ turnId, work: work.text, asked: work.asked }))
 }
 
 /** `turn.complete` of the main thread, once the other hooks are done. */
@@ -305,16 +325,20 @@ async function run($: $) {
   // Read last: a prompt of the person meanwhile drops the request.
   const { pending } = await read($, watch)
   if (!pending || isTurnRunning || isCompacting || isDropping) return
-  if (blockers.length > 0) return giveUp($, pending, blockers.join(' Also, '))
+  if (blockers.length > 0) {
+    await patch($, { pending: null })
+    // At once: what blocks may itself keep the session busy.
+    return submit($, { text: notRunText(blockers.join(' Also, '), pending.next), asked: null })
+  }
   const before = last
+  left = { text: pending.next, asked: pending.asked }
   const ran = await compact($, instructionsText(pending.note, lastingTasks(now.tasks)))
   // A turn came first: the person's drops the request, any other is waited for.
   if (ran === 'turn') return hasPersonWritten ? drop($, 'a prompt of the person came first.') : undefined
   if (ran === 'stopped') return drop($, 'the person stopped it.')
   if (ran !== null) return giveUp($, pending, ran.failure)
-  const { next } = pending
   await record($, { by: 'agent', note: pending.note, next: pending.next, asked: pending.asked, files: pending.files ?? [] }, before)
-  await resume($, pending.asked, hasPersonWritten ? resumeAfterPersonText(next) : next)
+  await resume($)
 }
 
 // The compaction itself: null once it ran, `turn` when one runs, `stopped` by the person, or why it failed.
@@ -324,12 +348,16 @@ async function compact($: $, instructions: string): Promise<null | 'turn' | 'sto
   isStopped = false
   try {
     const { skip } = await $.session.compact({ instructions })
-    if (skip !== undefined) return isStopped ? 'stopped' : { failure: skip }
+    if (skip !== undefined) {
+      left = null
+      return isStopped ? 'stopped' : { failure: skip }
+    }
     // Before anything else hears of it: neither the size nor the request may be taken again.
     last = { ...last, tokens: null }
     await patch($, { pending: null })
     return null
   } catch (err) {
+    left = null
     if (isStopped || (err as Error)?.name === 'AbortError') return 'stopped'
     // A queued prompt makes the session busy before its turn starts.
     if (isTurnRunning || (await $.session.info()).state?.status === 'busy') return 'turn'
@@ -339,9 +367,10 @@ async function compact($: $, instructions: string): Promise<null | 'turn' | 'sto
   }
 }
 
-/** `session.stop`: the person took over. */
-export function stopped() {
+/** `session.stop`: the person took over. The work no turn took yet goes with their next prompt. */
+export function stopped($: $) {
   isStopped = true
+  if (!isCompacting) void join($)
 }
 
 async function drop($: $, why: string) {
@@ -349,8 +378,30 @@ async function drop($: $, why: string) {
   await tell($, notRunText(why, null))
 }
 
+// Gives the work to the turn that starts, or to the next one: the row rides its first request. One that is refused leaves the work for later.
+async function join($: $) {
+  const work = left
+  left = null
+  if (!work) return
+  const isGiven = await tell($, resumeFirstText(work.text)).then(r => r.deny === undefined, () => false)
+  if (isGiven) given = work
+  else left = { ...work, text: resumeLaterText(work.text) }
+}
+
+// Submits the work, unless a prompt that waited goes first: the session is then
+// busy before its turn starts. Tried again each time the session is idle, since
+// that prompt may be refused, or start no turn.
+async function resume($: $) {
+  if (!left || isCompacting) return
+  const status = (await $.session.info()).state?.status
+  if (!left || status === 'busy' || status === 'waiting') return
+  const work = left
+  left = null
+  await submit($, work)
+}
+
 // What auto-model reads of a prompt that resumes the work is written before it.
-async function resume($: $, asked: ContextGuardAskedModel | null, text: string) {
+async function submit($: $, { text, asked }: Work) {
   await update($, askedModel, () => asked)
   const refusal = await $.prompt.submit({ text }).then(
     r => r.drop,
@@ -363,8 +414,10 @@ async function resume($: $, asked: ContextGuardAskedModel | null, text: string) 
 
 // The compaction did not run: the agent, which ended its turn for it, goes on all the same.
 async function giveUp($: $, pending: ContextGuardPending, why: string) {
+  // Set before anything else: a prompt that waited may start its turn meanwhile.
+  left = { text: notRunText(why, pending.next), asked: null }
   await patch($, { pending: null })
-  await resume($, null, notRunText(why, pending.next))
+  await resume($)
 }
 
 // ---- Prompts ----
@@ -531,10 +584,11 @@ export function compactCommanded(e: { args?: string; origin?: { kind: string; na
   commanded = { ...(e.origin?.kind === 'plugin' ? { by: 'mod', mod: e.origin.name } : { by: 'person' }), note: e.args ?? '' }
 }
 
-/** The session is idle: a `/compact` has ended, and a request it or a queued prompt held back can run. */
+/** The session is idle: a `/compact` has ended, and a request it or a queued prompt held back can run, as can the work to resume. */
 export async function idle($: $) {
   if (!isOn) return
   if (commanded) await notice($, { by: 'unknown' })
+  if (left) $.clock.after(0, () => void resume($).catch(() => undefined))
   if ((await read($, watch)).pending?.files && !isTurnRunning) $.clock.after(0, () => void run($).catch(() => undefined))
 }
 
