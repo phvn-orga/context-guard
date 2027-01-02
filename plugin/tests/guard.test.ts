@@ -33,6 +33,8 @@ type World = {
   refuses?: string
   /** The store takes nothing and gives nothing. */
   isStoreBroken?: boolean
+  /** A mod above refuses the rows given to the agent. */
+  isRowRefused?: boolean
 }
 
 // Stands for the engine beneath the mod: what it measures, runs and keeps.
@@ -95,6 +97,7 @@ const engine = (on: any, world: World = {}) => {
   })
   on('session.append', (_: any, e: any, next: any) => {
     const { text } = e.message.content[0]
+    if (w.isRowRefused) return { deny: 'refused' }
     ;(text.startsWith(TAUGHT) ? seen.taught : seen.told).push(text)
     return next(e)
   })
@@ -523,12 +526,157 @@ test('a refused prompt of the person leaves the request standing', async ($, on)
   expect(seen.submitted.map(s => s.text)).toEqual(['write the tests'])
 })
 
-test('what the person writes during the compaction comes before the plan that resumes', async ($, on) => {
+// ---- Prompts that arrive during the compaction ----
+
+// As the engine runs them: a prompt that waits keeps the session busy past the
+// compaction, then goes in a turn of its own, or in none when it is refused.
+const waits = (w: World) => (w.onCompact = () => void (w.status = 'busy'))
+const goes = async ($: any, { w, clock }: { w: World; clock: any }, prompt: object, { isLast = true, reason = 'answer' } = {}) => {
+  const r = await $.prompt.submit({ wait: false, ...prompt } as any)
+  if (r.drop === undefined) {
+    await $.turn.start({ text: 'go', turnId: 't1' } as any)
+    if (reason !== 'aborted') await request($)
+    await end($, reason)
+  }
+  if (isLast) w.status = 'idle'
+  await $.session.state({ status: 'idle' } as any)
+  await clock.settle()
+}
+const TYPED = { text: 'what is left?', origin: { kind: 'composer' } }
+const CI_PASSED = { text: 'CI passed', origin: { kind: 'plugin', name: 'ci-watch' } }
+
+for (const [who, prompt] of [
+  ['the person', TYPED],
+  ['an approval', { text: 'I approve request 4', origin: { kind: 'plugin', name: 'approvals', asUser: true } }],
+  ['another mod', CI_PASSED],
+] as const) {
+  test(`a prompt of ${who} that waited for the compaction shares its turn with the work to resume, which comes first and is given once`, async ($, on) => {
+    const world = engine(on)
+    const { w, seen, clock } = world
+    await start($)
+    waits(w)
+    await compactingTurn($, clock, { next: 'write the tests' })
+    expect(seen.submitted).toEqual([])
+    await $.prompt.submit({ wait: false, ...prompt } as any)
+    await $.turn.start({ text: prompt.text, turnId: 't1' } as any)
+    // Before the turn's first request, which carries it.
+    expect(seen.told).toHaveLength(1)
+    expect(seen.told[0]).toContain('do the work below first, then handle the prompt')
+    expect(seen.told[0]).toContain("When the person's words change or cancel this work, follow them.")
+    expect(seen.told[0]).toContain('write the tests')
+    await request($)
+    await end($)
+    w.status = 'idle'
+    await $.session.state({ status: 'idle' } as any)
+    await clock.settle()
+    expect(seen.submitted).toEqual([])
+    expect(seen.told).toHaveLength(1)
+    expect(seen.compactions).toHaveLength(1)
+  })
+}
+
+test('of several prompts that waited, the first shares its turn with the work, which the others do not hear of', async ($, on) => {
+  const world = engine(on)
+  const { w, seen, clock } = world
+  await start($)
+  waits(w)
+  await compactingTurn($, clock, { next: 'write the tests' })
+  await goes($, world, TYPED, { isLast: false })
+  expect(seen.told).toHaveLength(1)
+  await goes($, world, CI_PASSED)
+  expect(seen.told).toHaveLength(1)
+  expect(seen.submitted).toEqual([])
+})
+
+test('a prompt that waited and is refused leaves the work to the next one that waited, or to a prompt of the mod', async ($, on) => {
+  const world = engine(on)
+  const { w, seen, clock } = world
+  const refused = async (isLast: boolean) => {
+    w.refuses = 'blocked'
+    // The refusal is the waiting prompt's alone.
+    await $.prompt.submit({ wait: false, ...TYPED } as any)
+    w.refuses = undefined
+    if (isLast) w.status = 'idle'
+    await $.session.state({ status: 'idle' } as any)
+    await clock.settle()
+  }
+  await start($)
+  waits(w)
+  await compactingTurn($, clock, { next: 'write the tests' })
+  await refused(false)
+  expect(seen.submitted).toEqual([])
+  await goes($, world, CI_PASSED)
+  expect(seen.told).toHaveLength(1)
+  expect(seen.submitted).toEqual([])
+  w.tokens = 400_000
+  await compactingTurn($, clock, { next: 'write the docs', model: 'haiku', modelReason: 'r' })
+  await refused(true)
+  expect(seen.submitted).toEqual([{ text: 'write the docs', askedModel: { model: 'haiku', reason: 'r' } }])
+  expect(seen.told).toHaveLength(1)
+})
+
+test('a turn the person stops before its first request is not followed by a prompt of the mod: the row it was given waits for the next one', async ($, on) => {
+  const world = engine(on)
+  const { w, seen, clock } = world
+  await start($)
+  waits(w)
+  await compactingTurn($, clock, { next: 'write the tests' })
+  await goes($, world, TYPED, { reason: 'aborted' })
+  expect(seen.told).toHaveLength(1)
+  expect(seen.submitted).toEqual([])
+})
+
+test('a turn that starts before the mod hears that the compaction ran is given the work all the same', async ($, on) => {
   const { w, seen, clock } = engine(on)
   await start($)
-  w.onCompact = () => typed($, 'stop, keep the old module')
-  await compactingTurn($, clock, { next: 'delete the old module' })
-  expect(seen.submitted[0]?.text).toContain('Do it only if it still agrees with what they said')
+  w.onCompact = async () => {
+    w.status = 'busy'
+    w.tokens = undefined
+    await typed($, 'what is left?')
+    await $.turn.start({ text: 'what is left?', turnId: 't1' } as any)
+  }
+  await compactingTurn($, clock, { next: 'write the tests' })
+  expect(seen.told.filter(text => text.includes('write the tests'))).toHaveLength(1)
+  await end($)
+  w.status = 'idle'
+  await $.session.state({ status: 'idle' } as any)
+  await clock.settle()
+  expect(seen.submitted).toEqual([])
+})
+
+test('a row that is refused leaves the work to a prompt of the mod, once the turn has ended', async ($, on) => {
+  const world = engine(on)
+  const { w, seen, clock } = world
+  await start($)
+  waits(w)
+  await compactingTurn($, clock, { next: 'write the tests' })
+  w.isRowRefused = true
+  await goes($, world, TYPED)
+  expect(seen.submitted.map(s => s.text)).toEqual(['write the tests'])
+})
+
+test('the work does not follow into another conversation, opened by a command that waited for the compaction', async ($, on) => {
+  const world = engine(on)
+  const { w, seen, clock } = world
+  await start($)
+  waits(w)
+  await compactingTurn($, clock, { next: 'write the tests' })
+  world.setSession('s2')
+  await goes($, world, TYPED)
+  expect(seen.told).toEqual([])
+  expect(seen.submitted).toEqual([])
+})
+
+test('a compaction that did not run leaves the work to the prompt that waited, with the reason', async ($, on) => {
+  const world = engine(on, { skip: 'nothing to compact' })
+  const { w, seen, clock } = world
+  await start($)
+  waits(w)
+  await compactingTurn($, clock, { next: 'write the tests' })
+  await goes($, world, TYPED)
+  expect(seen.told).toHaveLength(1)
+  expect(seen.told[0]).toContain('did not run: nothing to compact\n\nWhat you had left to do: write the tests')
+  expect(seen.submitted).toEqual([])
 })
 
 test('a compaction the person stops does not start the agent again', async ($, on) => {

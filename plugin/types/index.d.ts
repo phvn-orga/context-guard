@@ -70,7 +70,8 @@ declare module 'claude-code' {
        * The model asked for with the last compaction; null when it asked for
        * none. Written before each prompt this mod submits to resume the work:
        * it holds for that prompt alone, which `prompt.submit` tells by its
-       * origin, `{ kind: 'plugin', name: 'context-guard' }`.
+       * origin, `{ kind: 'plugin', name: 'context-guard' }`. Work that joins
+       * the turn of another prompt has no such prompt: nothing asks for its model.
        */
       askedModel: ContextGuardAskedModel | null
       /**

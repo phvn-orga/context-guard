@@ -45,7 +45,7 @@ A compaction has a cost: the summary to write, the new context to cache, the fil
 | Field | Content |
 |---|---|
 | `note` | All that has to survive: decisions, state of the work, references. It joins the summary, and replaces the state an earlier summary gave: finished work is left out, decisions and constraints that still hold are kept. |
-| `next` | The work to go on with, required. It becomes the prompt that resumes the work. To compact with no work to follow, run `/compact` yourself. |
+| `next` | The work to go on with, required. It becomes the prompt that resumes the work, or joins the turn of a prompt that arrived meanwhile. To compact with no work to follow, run `/compact` yourself. |
 | `model`, `modelReason` | The model that work calls for, and why, when it is not the one that runs. |
 
 The agent is told to write nothing elsewhere to prepare a compaction: no file, no `CLAUDE.md`, no memory, no issue.
@@ -69,9 +69,13 @@ A refused call also takes back a compaction accepted earlier in the same turn.
 
 A prompt you send before the compaction starts goes first, and the compaction is dropped. If the compaction does not run for another reason, the agent is told why and goes on with what it had left to do.
 
+A prompt that arrives during the compaction (yours, an approval, another mod's message) waits for its end. The agent then handles both in one turn: it reads the prompt, does the work it had left first, then handles the prompt. What you wrote wins when it changes or cancels that work. When several prompts wait, the first one shares that turn, and each of the others gets its own after it, in order.
+
 ### Another model
 
 The mod does not change the model itself: it publishes the one asked for, and [auto-model](https://github.com/phvn-orga/auto-model) (0.4.0 or later) runs the work that resumes on it. Without auto-model, the model stays, and asking for another one does not lift the lower threshold.
+
+When a prompt arrived during the compaction, the turn it shares with the work runs on the model of that prompt, not on the one asked for.
 
 ## Command
 

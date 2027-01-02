@@ -10,6 +10,11 @@
 // compaction to the next response, and the background tasks are followed from
 // the calls that start them and the notifications that end them.
 //
+// Prompts that arrive during a compaction wait for its end, then go one by one,
+// each in its own turn, ahead of any prompt the mod submits. So the work to
+// resume joins the turn the first of them starts, and is a prompt of the mod
+// only when none waits.
+//
 // register.ts wires the engine's events to the functions below.
 
 import { atom, read, update } from 'claude-code'
@@ -36,7 +41,7 @@ import {
   openTopicsFrom,
   ranText,
   refusalText,
-  resumeAfterPersonText,
+  resumeFirstText,
   refusalsOf,
   sizeText,
   standingText,
@@ -86,6 +91,8 @@ let isTurnRunning = false
 // A compaction of this mod is under way, and the person sent a prompt since it was asked of the engine.
 let isCompacting = false
 let hasPersonWritten = false
+// The work to resume, from the compaction on, until a turn or a prompt of the mod takes it.
+let left: { text: string; asked: ContextGuardAskedModel | null } | null = null
 // A prompt of the person is dropping the request, and the person pressed Stop since the compaction was asked for.
 let isDropping = false
 let isStopped = false
@@ -147,6 +154,7 @@ async function enter($: $): Promise<boolean> {
   const id = await $.session.id()
   if ((await read($, watch)).session === id) return false
   forget()
+  left = null
   await patch($, { session: id, pending: null })
   await publish($)
   return true
@@ -280,6 +288,8 @@ export async function turnStarted($: $) {
   isSizeSaid = false
   files = []
   await teach($)
+  // The turn may start before the engine answers for the compaction: the size gone tells that it ran.
+  if (left && (!isCompacting || (await sizeNow($)) === null)) await join($)
 }
 
 /** `turn.complete` of the main thread, once the other hooks are done. */
@@ -307,14 +317,14 @@ async function run($: $) {
   if (!pending || isTurnRunning || isCompacting || isDropping) return
   if (blockers.length > 0) return giveUp($, pending, blockers.join(' Also, '))
   const before = last
+  left = { text: pending.next, asked: pending.asked }
   const ran = await compact($, instructionsText(pending.note, lastingTasks(now.tasks)))
   // A turn came first: the person's drops the request, any other is waited for.
   if (ran === 'turn') return hasPersonWritten ? drop($, 'a prompt of the person came first.') : undefined
   if (ran === 'stopped') return drop($, 'the person stopped it.')
   if (ran !== null) return giveUp($, pending, ran.failure)
-  const { next } = pending
   await record($, { by: 'agent', note: pending.note, next: pending.next, asked: pending.asked, files: pending.files ?? [] }, before)
-  await resume($, pending.asked, hasPersonWritten ? resumeAfterPersonText(next) : next)
+  await resume($)
 }
 
 // The compaction itself: null once it ran, `turn` when one runs, `stopped` by the person, or why it failed.
@@ -324,12 +334,16 @@ async function compact($: $, instructions: string): Promise<null | 'turn' | 'sto
   isStopped = false
   try {
     const { skip } = await $.session.compact({ instructions })
-    if (skip !== undefined) return isStopped ? 'stopped' : { failure: skip }
+    if (skip !== undefined) {
+      left = null
+      return isStopped ? 'stopped' : { failure: skip }
+    }
     // Before anything else hears of it: neither the size nor the request may be taken again.
     last = { ...last, tokens: null }
     await patch($, { pending: null })
     return null
   } catch (err) {
+    left = null
     if (isStopped || (err as Error)?.name === 'AbortError') return 'stopped'
     // A queued prompt makes the session busy before its turn starts.
     if (isTurnRunning || (await $.session.info()).state?.status === 'busy') return 'turn'
@@ -349,9 +363,26 @@ async function drop($: $, why: string) {
   await tell($, notRunText(why, null))
 }
 
-// What auto-model reads of a prompt that resumes the work is written before it.
-async function resume($: $, asked: ContextGuardAskedModel | null, text: string) {
+// The work goes with the first request of the turn that a prompt which waited started. A row that is refused leaves it for later.
+async function join($: $) {
+  const work = left
+  left = null
+  if (!work) return
+  const isGiven = await tell($, resumeFirstText(work.text)).then(r => r.deny === undefined, () => false)
+  if (!isGiven) left = work
+}
+
+// The work as a prompt of the mod, when no other goes first. Tried again each
+// time the session is idle: a prompt that waited may be refused, or start no turn.
+async function resume($: $) {
+  if (!left || isCompacting) return
+  const { text, asked } = left
+  // What auto-model reads of the prompt is written before it.
   await update($, askedModel, () => asked)
+  // Read last: a prompt that waited makes the session busy before its turn starts.
+  const status = (await $.session.info()).state?.status
+  if (!left || status === 'busy' || status === 'waiting') return
+  left = null
   const refusal = await $.prompt.submit({ text }).then(
     r => r.drop,
     err => (err instanceof Error ? err.message : String(err)),
@@ -364,7 +395,8 @@ async function resume($: $, asked: ContextGuardAskedModel | null, text: string) 
 // The compaction did not run: the agent, which ended its turn for it, goes on all the same.
 async function giveUp($: $, pending: ContextGuardPending, why: string) {
   await patch($, { pending: null })
-  await resume($, null, notRunText(why, pending.next))
+  left = { text: notRunText(why, pending.next), asked: null }
+  await resume($)
 }
 
 // ---- Prompts ----
@@ -531,10 +563,11 @@ export function compactCommanded(e: { args?: string; origin?: { kind: string; na
   commanded = { ...(e.origin?.kind === 'plugin' ? { by: 'mod', mod: e.origin.name } : { by: 'person' }), note: e.args ?? '' }
 }
 
-/** The session is idle: a `/compact` has ended, and a request it or a queued prompt held back can run. */
+/** The session is idle: a `/compact` has ended, and a request it or a queued prompt held back can run, as can the work to resume. */
 export async function idle($: $) {
   if (!isOn) return
   if (commanded) await notice($, { by: 'unknown' })
+  if (left) $.clock.after(0, () => void resume($).catch(() => undefined))
   if ((await read($, watch)).pending?.files && !isTurnRunning) $.clock.after(0, () => void run($).catch(() => undefined))
 }
 
