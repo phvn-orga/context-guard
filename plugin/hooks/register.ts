@@ -70,7 +70,7 @@ export const register: Register = (on, options) => {
   }).catch(($, e, next) => next(e))
 
   on('session.stop', ($, e, next) => {
-    stopped()
+    stopped($)
     return next(e)
   })
 

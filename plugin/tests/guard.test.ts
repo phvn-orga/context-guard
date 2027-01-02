@@ -505,6 +505,8 @@ test('a compaction the engine does not run, or one a subagent started since woul
   await begin($)
   await ask($, { next: 'write the tests' })
   w.agents = [{ id: 'a1', status: 'running', description: 'find callers' }]
+  // As the engine says it while a subagent runs, with no prompt waiting.
+  w.status = 'busy'
   await end($)
   await clock.settle()
   expect(seen.compactions).toHaveLength(1)
@@ -561,7 +563,7 @@ for (const [who, prompt] of [
     await $.turn.start({ text: prompt.text, turnId: 't1' } as any)
     // Before the turn's first request, which carries it.
     expect(seen.told).toHaveLength(1)
-    expect(seen.told[0]).toContain('do the work below first, then handle the prompt')
+    expect(seen.told[0]).toContain('do the work below first, then handle them')
     expect(seen.told[0]).toContain("When the person's words change or cancel this work, follow them.")
     expect(seen.told[0]).toContain('write the tests')
     await request($)
@@ -575,7 +577,19 @@ for (const [who, prompt] of [
   })
 }
 
-test('of several prompts that waited, the first shares its turn with the work, which the others do not hear of', async ($, on) => {
+test('several prompts that waited and go in one turn share it with the work, given once', async ($, on) => {
+  const world = engine(on)
+  const { w, seen, clock } = world
+  await start($)
+  waits(w)
+  await compactingTurn($, clock, { next: 'write the tests' })
+  await typed($, 'what is left?')
+  await goes($, world, TYPED)
+  expect(seen.told).toHaveLength(1)
+  expect(seen.submitted).toEqual([])
+})
+
+test('of several prompts that waited and go one by one, the first shares its turn with the work, which the others do not hear of', async ($, on) => {
   const world = engine(on)
   const { w, seen, clock } = world
   await start($)
@@ -626,6 +640,40 @@ test('a turn the person stops before its first request is not followed by a prom
   expect(seen.submitted).toEqual([])
 })
 
+test('a Stop before the turn took the work leaves it to the next prompt, and the mod sends none', async ($, on) => {
+  const { w, seen, clock } = engine(on)
+  await start($)
+  waits(w)
+  await compactingTurn($, clock, { next: 'write the tests' })
+  await typed($, 'what is left?')
+  await $.session.stop({ isTurnRunning: false } as any)
+  w.status = 'idle'
+  await $.session.state({ status: 'idle' } as any)
+  await clock.settle()
+  expect(seen.submitted).toEqual([])
+  expect(seen.told).toHaveLength(1)
+  expect(seen.told[0]).toContain('do the work below first')
+})
+
+test('a turn that comes before the compaction is not given the work, even when an earlier compaction left no size', async ($, on) => {
+  const { w, seen, clock } = engine(on)
+  await start($)
+  await begin($)
+  await ask($, { next: 'write the tests' })
+  await $.command.run({ command: 'compact', args: '', origin: { kind: 'composer' } } as any)
+  await end($)
+  w.tokens = undefined
+  w.onCompact = async () => {
+    w.status = 'busy'
+    await $.turn.start({ text: 'CI passed', turnId: 't2' } as any)
+    TURN_FIRST()
+  }
+  await $.session.state({ status: 'idle' } as any)
+  await clock.settle()
+  expect(seen.compactions).toHaveLength(1)
+  expect(seen.told).toEqual([])
+})
+
 test('a turn that starts before the mod hears that the compaction ran is given the work all the same', async ($, on) => {
   const { w, seen, clock } = engine(on)
   await start($)
@@ -644,7 +692,7 @@ test('a turn that starts before the mod hears that the compaction ran is given t
   expect(seen.submitted).toEqual([])
 })
 
-test('a row that is refused leaves the work to a prompt of the mod, once the turn has ended', async ($, on) => {
+test('a row that is refused leaves the work to a prompt of the mod, once the turn has ended, unless what was said since changes it', async ($, on) => {
   const world = engine(on)
   const { w, seen, clock } = world
   await start($)
@@ -652,7 +700,9 @@ test('a row that is refused leaves the work to a prompt of the mod, once the tur
   await compactingTurn($, clock, { next: 'write the tests' })
   w.isRowRefused = true
   await goes($, world, TYPED)
-  expect(seen.submitted.map(s => s.text)).toEqual(['write the tests'])
+  expect(seen.submitted).toHaveLength(1)
+  expect(seen.submitted[0]?.text).toContain('only if it still agrees with what the person wrote since')
+  expect(seen.submitted[0]?.text).toContain('write the tests')
 })
 
 test('the work does not follow into another conversation, opened by a command that waited for the compaction', async ($, on) => {

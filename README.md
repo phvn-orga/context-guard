@@ -69,7 +69,7 @@ A refused call also takes back a compaction accepted earlier in the same turn.
 
 A prompt you send before the compaction starts goes first, and the compaction is dropped. If the compaction does not run for another reason, the agent is told why and goes on with what it had left to do.
 
-A prompt that arrives during the compaction (yours, an approval, another mod's message) waits for its end. The agent then handles both in one turn: it reads the prompt, does the work it had left first, then handles the prompt. What you wrote wins when it changes or cancels that work. When several prompts wait, the first one shares that turn, and each of the others gets its own after it, in order.
+A prompt that arrives during the compaction (yours, an approval, another mod's message) waits for its end. The agent then handles both in one turn: it reads the prompt, does the work it had left first, then handles the prompt. What you wrote wins when it changes or cancels that work. Several prompts from the same source share that turn. When their sources differ, such as one you typed and an approval, Claude Code runs them one by one: the first shares the turn, and the others follow in order.
 
 ### Another model
 
